@@ -445,6 +445,7 @@ pub(crate) fn expand_fixed_offset_layout(
             /// A fallible mutation may modify the record before returning an error.
             /// After such an error, drop this mutable view and validate the storage
             /// again with checked decoding before reading it.
+            #[inline(always)]
             pub fn as_view(&self) -> #view_name<'_> {
                 let bytes = if self.covers_entire_storage {
                     &self.borrowed[..]
@@ -1484,18 +1485,47 @@ impl FixedFieldKind {
             } => {
                 let ty = value.ty();
                 let size = usize_lit(value.size());
-                let slot = quote!(&mut self.borrowed[#offset..#offset + #size]);
+                let slot = quote!(
+                    // SAFETY: Mutable-view construction validates the complete
+                    // fixed prefix. Unchecked construction requires the caller
+                    // to uphold the same invariant.
+                    unsafe {
+                        core::slice::from_raw_parts_mut(
+                            self.borrowed.as_mut_ptr().add(#offset),
+                            #size,
+                        )
+                    }
+                );
                 if matches!(value, FixedValueKind::Bool { .. }) {
                     (
                         quote!(::wheels::layout::LayoutBoolMut<'_>),
-                        quote!(::wheels::layout::LayoutBoolMut::new(&mut self.borrowed[#offset])),
+                        quote!(::wheels::layout::LayoutBoolMut::new(
+                            // SAFETY: The mutable-view invariant guarantees
+                            // that this field byte is present.
+                            unsafe { &mut *self.borrowed.as_mut_ptr().add(#offset) }
+                        )),
                     )
                 } else if can_mut_borrow_value(value, offset_value, buffer_offset) {
-                    (quote!(&mut #ty), quote!(::bytemuck::from_bytes_mut(#slot)))
+                    (
+                        quote!(&mut #ty),
+                        quote!(
+                            // SAFETY: The mutable-view invariant guarantees the
+                            // field bounds; the schema proves its alignment.
+                            unsafe {
+                                &mut *self.borrowed.as_mut_ptr().add(#offset).cast::<#ty>()
+                            }
+                        ),
+                    )
                 } else {
                     (
                         quote!(::wheels::layout::LayoutCopyMut<'_, #ty>),
-                        quote!(::wheels::layout::LayoutCopyMut::new(#slot)),
+                        quote!(
+                            // SAFETY: The mutable-view invariant guarantees
+                            // that this fixed-size field is fully present.
+                            unsafe {
+                                ::wheels::layout::LayoutCopyMut::__new_unchecked(#slot)
+                            }
+                        ),
                     )
                 }
             }
@@ -1567,6 +1597,7 @@ impl FixedFieldKind {
             }
         };
         quote! {
+            #[inline(always)]
             pub fn #field_mut_ident(&mut self) -> #handle {
                 #field
             }

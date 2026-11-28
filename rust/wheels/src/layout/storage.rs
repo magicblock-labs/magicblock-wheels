@@ -99,6 +99,7 @@ impl LayoutStorageMut for pinocchio::account::AccountView {
     where
         Self: 'a;
 
+    #[inline(always)]
     fn borrow_data_mut(&self) -> Result<Self::RefMut<'_>, ProgramError> {
         Ok(AccountWriteGuard {
             account: self,
@@ -120,16 +121,20 @@ pub struct AccountWriteGuard<'a> {
 impl Deref for AccountWriteGuard<'_> {
     type Target = [u8];
 
+    #[inline(always)]
     fn deref(&self) -> &[u8] {
-        self.borrowed.as_deref().expect("account data is borrowed")
+        // SAFETY: `borrowed` is `None` only inside `resize`, while the old
+        // account borrow is released and before its replacement is installed.
+        unsafe { self.borrowed.as_deref().unwrap_unchecked() }
     }
 }
 
 impl DerefMut for AccountWriteGuard<'_> {
+    #[inline(always)]
     fn deref_mut(&mut self) -> &mut [u8] {
-        self.borrowed
-            .as_deref_mut()
-            .expect("account data is borrowed")
+        // SAFETY: `borrowed` is `None` only inside `resize`, while the old
+        // account borrow is released and before its replacement is installed.
+        unsafe { self.borrowed.as_deref_mut().unwrap_unchecked() }
     }
 }
 

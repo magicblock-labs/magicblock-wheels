@@ -21,19 +21,40 @@ pub struct LayoutCopyMut<'a, T> {
 
 impl<'a, T: Pod> LayoutCopyMut<'a, T> {
     #[doc(hidden)]
+    #[inline(always)]
     pub fn new(bytes: &'a mut [u8]) -> Self {
+        assert_eq!(bytes.len(), core::mem::size_of::<T>());
+
+        // SAFETY: The length was checked immediately above.
+        unsafe { Self::__new_unchecked(bytes) }
+    }
+
+    /// Creates a mutable copy slot without checking its encoded size.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must contain exactly one encoded `T`.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn __new_unchecked(bytes: &'a mut [u8]) -> Self {
         Self {
             bytes,
             _marker: PhantomData,
         }
     }
 
+    #[inline(always)]
     pub fn get(&self) -> T {
-        bytemuck::pod_read_unaligned(self.bytes)
+        // SAFETY: Both constructors guarantee that the slice contains one `T`.
+        // `T: Pod` permits reading any initialized bit pattern.
+        unsafe { core::ptr::read_unaligned(self.bytes.as_ptr().cast::<T>()) }
     }
 
+    #[inline(always)]
     pub fn set(&mut self, value: T) {
-        self.bytes.copy_from_slice(bytemuck::bytes_of(&value));
+        // SAFETY: Both constructors guarantee enough writable bytes for one
+        // `T`; `write_unaligned` does not require pointer alignment.
+        unsafe { core::ptr::write_unaligned(self.bytes.as_mut_ptr().cast::<T>(), value) }
     }
 }
 
