@@ -72,6 +72,7 @@ pub(crate) fn expand_fixed_offset_layout(
     let mut where_bounds = Vec::<proc_macro2::TokenStream>::new();
     let mut view_methods = Vec::new();
     let mut view_mut_methods = Vec::new();
+    let mut field_offset_consts = Vec::new();
 
     let mut schema_checks = Vec::new();
     let mut validate_steps = Vec::new();
@@ -141,6 +142,12 @@ pub(crate) fn expand_fixed_offset_layout(
                 quote!(#offset)
             })
             .unwrap_or_else(|| offset_expr.clone());
+        let field_offset_const = offset_const_ident(field_ident);
+        let field_offset_doc = format!("Byte offset of field `{field_ident}`");
+        field_offset_consts.push(quote! {
+            #[doc = #field_offset_doc]
+            pub const #field_offset_const: usize = #field_offset;
+        });
         validate_steps.push(layout.gen_validate_step(field_offset.clone(), field_ident));
         view_methods.push(layout.gen_view_methods(field_offset.clone(), field_ident)?);
         view_mut_methods.push(layout.gen_view_mut_methods(
@@ -512,6 +519,8 @@ pub(crate) fn expand_fixed_offset_layout(
 
         impl #struct_name {
             #datalen_vars
+
+            #(#field_offset_consts)*
 
             #[doc = "Byte offsets marking the start of each field"]
             pub const OFFSETS: [usize; #field_count_expr] = #offsets_expr;
@@ -2017,6 +2026,12 @@ fn accessor_ident(field_ident: &Ident) -> Ident {
     } else {
         format_ident!("{}", trimmed)
     }
+}
+
+fn offset_const_ident(field_ident: &Ident) -> Ident {
+    let field_name = field_ident.to_string();
+    let field_name = field_name.strip_prefix("r#").unwrap_or(&field_name);
+    format_ident!("OFFSET_{}", field_name.to_ascii_uppercase())
 }
 
 fn can_mut_borrow_value(

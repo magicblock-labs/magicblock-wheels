@@ -759,6 +759,11 @@ impl PrivateTransferFixedArgs {
 #[test]
 fn fixed_capacity_layout_validates_its_wire_format_and_prefix() {
     assert_eq!(PrivateTransferFixedArgs::DATA_LEN, 112);
+    assert_eq!(PrivateTransferFixedArgs::OFFSET_SHUTTLE_ID, 0);
+    assert_eq!(PrivateTransferFixedArgs::OFFSET_AMOUNT, 4);
+    assert_eq!(PrivateTransferFixedArgs::OFFSET_VALIDATOR, 12);
+    assert_eq!(PrivateTransferFixedArgs::OFFSET_RECIPIENTS, 45);
+    assert_eq!(PrivateTransferFixedArgs::OFFSET_CHECKSUM, 110);
     assert_eq!(PrivateTransferFixedArgs::OFFSETS, [0, 4, 12, 45, 110]);
 
     let mut value = PrivateTransferFixedArgs::example();
