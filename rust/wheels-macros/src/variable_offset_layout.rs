@@ -297,7 +297,11 @@ pub(crate) fn expand_variable_offset_layout(
                     bytes: &'a [u8]
                 ) -> core::result::Result<(Self::View<'a>, &'a [u8]), ::wheels::DataLayoutError> {
                     let (encoded_len, field_offsets) = Self::__validate_prefix(bytes)?;
-                    let (bytes, remaining) = bytes.split_at(encoded_len);
+                    // SAFETY: validation guarantees that the complete encoded
+                    // prefix is within `bytes`.
+                    let (bytes, remaining) = unsafe {
+                        bytes.split_at_unchecked(encoded_len)
+                    };
                     Ok((#view_name { bytes, field_offsets }, remaining))
                 }
             }
@@ -348,41 +352,6 @@ pub(crate) fn expand_variable_offset_layout(
                 #(#validate_steps)*
 
                 Ok((offset, field_offsets))
-            }
-
-            fn __read_len_header(
-                bytes: &[u8],
-                offset: usize,
-                len_width: usize,
-                capacity: usize,
-                field_name: &str,
-            ) -> core::result::Result<usize, ::wheels::DataLayoutError> {
-                let mut raw = [0u8; 8];
-                raw[..len_width].copy_from_slice(&bytes[offset..offset + len_width]);
-                let raw_len = u64::from_le_bytes(raw);
-                match <usize as core::convert::TryFrom<u64>>::try_from(raw_len) {
-                    Ok(len) => {
-                        if len > capacity {
-                            ::pinocchio_log::log!(
-                                "Length header for field {} encodes {} which exceeds capacity {}",
-                                field_name,
-                                len,
-                                capacity,
-                            );
-                            Err(::wheels::DataLayoutError::LengthExceedsCapacity)
-                        } else {
-                            Ok(len)
-                        }
-                    }
-                    Err(_) => {
-                        ::pinocchio_log::log!(
-                            "Length header for field {} encodes {} which exceeds this target's capacity",
-                            field_name,
-                            raw_len,
-                        );
-                        Err(::wheels::DataLayoutError::LengthExceedsCapacity)
-                    }
-                }
             }
 
             fn __prefix_list_end<T>(
@@ -854,13 +823,7 @@ impl FieldLayout {
             },
             Self::Vec { elem, flexible } => {
                 let len_width_lit = usize_lit(flexible.len_width);
-                let len_expr = checked_read_len_expr(
-                    quote!(bytes),
-                    quote!(offset),
-                    flexible.len_width,
-                    flexible.capacity(),
-                    &field_name,
-                );
+                let len_expr = read_len_expr(quote!(bytes), quote!(offset), flexible.len_width);
                 match elem {
                     VecElementKind::VariableSizeLayout { ty } => quote! {
                         let data_offset = offset + #len_width_lit;
@@ -874,10 +837,24 @@ impl FieldLayout {
                         }
 
                         let len = #len_expr;
+                        if len > bytes.len() - data_offset {
+                            ::pinocchio_log::log!(
+                                "Truncated Vec payload for field {}: declared {} entries but only {} payload bytes remain",
+                                #field_name,
+                                len,
+                                bytes.len() - data_offset,
+                            );
+                            return Err(::wheels::DataLayoutError::TruncatedVectorPayload);
+                        }
                         offset = Self::__prefix_list_end::<#ty>(bytes, data_offset, len)?;
                     },
                     _ => {
                         let elem_size = elem.size_expr();
+                        let available_len = if elem.known_size() == Some(1) {
+                            quote!(bytes.len() - data_offset)
+                        } else {
+                            quote!((bytes.len() - data_offset) / #elem_size)
+                        };
                         let alignment_check = match elem.borrowed_slice_alignment() {
                             Some(align) if align > 1 => {
                                 let elem_align = usize_lit(align);
@@ -918,16 +895,17 @@ impl FieldLayout {
                             let len = #len_expr;
                             #alignment_check
 
-                            let end = data_offset + len * #elem_size;
-                            if end > bytes.len() {
+                            let available_len = #available_len;
+                            if len > available_len {
                                 ::pinocchio_log::log!(
-                                    "Truncated Vec payload for field {}: need {} bytes, have {}",
+                                    "Truncated Vec payload for field {}: declared {} elements but only {} fit",
                                     #field_name,
-                                    end,
-                                    bytes.len(),
+                                    len,
+                                    available_len,
                                 );
                                 return Err(::wheels::DataLayoutError::TruncatedVectorPayload);
                             }
+                            let end = data_offset + len * #elem_size;
 
                             #element_validation
                             offset = end;
@@ -1451,7 +1429,7 @@ impl FieldLayout {
                 let len_width_lit = usize_lit(flexible.len_width);
                 let offset_expr = field_offset.view_expr();
                 let len_expr =
-                    validated_len_expr(quote!(self.bytes), offset_expr.clone(), flexible.len_width);
+                    read_len_expr(quote!(self.bytes), offset_expr.clone(), flexible.len_width);
 
                 let start_expr = field_offset.fixed_offset().map_or_else(
                     || quote!(#offset_expr + #len_width_lit),
@@ -2494,18 +2472,34 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<FieldAttributes> {
     Ok(attributes)
 }
 
-fn checked_read_len_expr(
+fn read_len_expr(
     bytes_expr: proc_macro2::TokenStream,
     offset_expr: proc_macro2::TokenStream,
     len_width: usize,
-    capacity: usize,
-    field_name: &str,
 ) -> proc_macro2::TokenStream {
-    let len_width_lit = usize_lit(len_width);
-    let capacity_lit = usize_lit(capacity);
-    quote! {
-        Self::__read_len_header(#bytes_expr, #offset_expr, #len_width_lit, #capacity_lit, #field_name)?
-    }
+    let integer = match len_width {
+        1 => return quote!(unsafe { *(#bytes_expr).as_ptr().add(#offset_expr) } as usize),
+        2 => quote!(u16),
+        4 => quote!(u32),
+        8 => quote!(u64),
+        _ => {
+            let len_width = usize_lit(len_width);
+            return quote!({
+                let ptr = unsafe { (#bytes_expr).as_ptr().add(#offset_expr) };
+                let mut len = 0usize;
+                let mut index = 0usize;
+                while index < #len_width {
+                    len |= unsafe { *ptr.add(index) as usize } << (index * 8);
+                    index += 1;
+                }
+                len
+            });
+        }
+    };
+    quote!(unsafe {
+        core::ptr::read_unaligned((#bytes_expr).as_ptr().add(#offset_expr).cast::<#integer>())
+            as usize
+    })
 }
 
 fn variable_getter_tokens(
@@ -2545,46 +2539,6 @@ fn variable_getter_tokens(
             // field type is `Pod`, so every encoded bit pattern is valid.
             unsafe { &*self.bytes.as_ptr().add(#offset).cast::<#ty>() }
         })),
-    }
-}
-
-fn validated_len_expr(
-    bytes_expr: proc_macro2::TokenStream,
-    offset_expr: proc_macro2::TokenStream,
-    len_width: usize,
-) -> proc_macro2::TokenStream {
-    let integer = match len_width {
-        1 => return quote!(unsafe { *(#bytes_expr).as_ptr().add(#offset_expr) } as usize),
-        2 => quote!(u16),
-        4 => quote!(u32),
-        8 => quote!(u64),
-        _ => {
-            let len_width = usize_lit(len_width);
-            return quote!({
-                // SAFETY: decoding validated the complete length header.
-                let raw = unsafe {
-                    let ptr = (#bytes_expr).as_ptr().add(#offset_expr);
-                    let mut raw = 0u64;
-                    let mut index = 0usize;
-                    while index < #len_width {
-                        raw |= (*ptr.add(index) as u64) << (index * 8);
-                        index += 1;
-                    }
-                    raw
-                };
-                <usize as core::convert::TryFrom<u64>>::try_from(raw)
-                    .expect("validated len header")
-            });
-        }
-    };
-    quote! {{
-        // SAFETY: decoding validated the complete length header.
-        let raw = unsafe {
-            core::ptr::read_unaligned((#bytes_expr).as_ptr().add(#offset_expr).cast::<#integer>())
-        };
-        <usize as core::convert::TryFrom<#integer>>::try_from(raw)
-            .expect("validated len header")
-    }
     }
 }
 
