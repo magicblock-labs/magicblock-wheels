@@ -226,6 +226,7 @@ pub(crate) fn expand_fixed_offset_layout(
                     Ok(#view_mut_name {
                         borrowed,
                         covers_entire_storage,
+                        _storage: core::marker::PhantomData,
                     })
                 }
             },
@@ -376,10 +377,37 @@ pub(crate) fn expand_fixed_offset_layout(
             <Self as ::wheels::layout::Decodable>::decode(&borrowed)
                 .map_err(::pinocchio::error::ProgramError::from)?;
 
-            Ok(#view_mut_name {
+            // SAFETY: checked decoding validated the complete borrowed record.
+            Ok(unsafe {
+                Self::decode_mut_from_guard_unchecked::<__WheelsStorage, _>(borrowed)
+            })
+        }
+
+        /// Creates a mutable view from an existing exclusive storage guard.
+        ///
+        /// # Safety
+        ///
+        /// The guard must contain exactly one valid record of this layout. Its
+        /// address must satisfy the declared `buffer_offset`, and every encoded
+        /// tag, length, capacity, nested layout, and field boundary must be valid.
+        #[doc(hidden)]
+        #[inline(always)]
+        pub unsafe fn decode_mut_from_guard_unchecked<
+            'a,
+            __WheelsStorage,
+            __WheelsGuard,
+        >(
+            borrowed: __WheelsGuard,
+        ) -> #view_mut_name<'a, __WheelsStorage, __WheelsGuard>
+        where
+            __WheelsStorage: ::wheels::layout::LayoutStorageMut + ?Sized,
+            __WheelsGuard: ::wheels::layout::LayoutWriteGuard + 'a,
+        {
+            #view_mut_name {
                 borrowed,
                 covers_entire_storage: true,
-            })
+                _storage: core::marker::PhantomData,
+            }
         }
 
         /// Creates a mutable view without validating the encoded layout.
@@ -398,32 +426,46 @@ pub(crate) fn expand_fixed_offset_layout(
         where
             __WheelsStorage: ::wheels::layout::LayoutStorageMut + ?Sized,
         {
-            Ok(#view_mut_name {
-                borrowed: storage.borrow_data_mut()?,
-                covers_entire_storage: true,
+            let borrowed = storage.borrow_data_mut()?;
+            // SAFETY: this method forwards its documented requirements.
+            Ok(unsafe {
+                Self::decode_mut_from_guard_unchecked::<__WheelsStorage, _>(borrowed)
             })
         }
     };
     let view_mut_bounds = where_bounds.iter();
     let view_mut_type = quote! {
         #[allow(dead_code)]
-        pub struct #view_mut_name<'a, __WheelsStorage>
+        pub struct #view_mut_name<
+            'a,
+            __WheelsStorage,
+            __WheelsGuard = <__WheelsStorage as ::wheels::layout::LayoutStorageMut>::RefMut<'a>,
+        >
         where
             __WheelsStorage: ::wheels::layout::LayoutStorageMut + ?Sized + 'a,
+            __WheelsGuard: ::wheels::layout::LayoutWriteGuard + 'a,
         {
-            borrowed: __WheelsStorage::RefMut<'a>,
+            borrowed: __WheelsGuard,
             covers_entire_storage: bool,
+            _storage: core::marker::PhantomData<&'a __WheelsStorage>,
         }
 
-        impl<'a, __WheelsStorage: ::wheels::layout::LayoutStorageMut + ?Sized> core::fmt::Debug for #view_mut_name<'a, __WheelsStorage> {
+        impl<'a, __WheelsStorage, __WheelsGuard> core::fmt::Debug
+            for #view_mut_name<'a, __WheelsStorage, __WheelsGuard>
+        where
+            __WheelsStorage: ::wheels::layout::LayoutStorageMut + ?Sized,
+            __WheelsGuard: ::wheels::layout::LayoutWriteGuard + 'a,
+        {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 f.debug_struct(stringify!(#view_mut_name)).field("storage_len", &self.borrowed.len()).finish()
             }
         }
 
-        impl<'a, __WheelsStorage> #view_mut_name<'a, __WheelsStorage>
+        impl<'a, __WheelsStorage, __WheelsGuard>
+            #view_mut_name<'a, __WheelsStorage, __WheelsGuard>
         where
             __WheelsStorage: ::wheels::layout::LayoutStorageMut + ?Sized,
+            __WheelsGuard: ::wheels::layout::LayoutWriteGuard + 'a,
             #(#view_mut_bounds,)*
         {
             /// Reads the backing bytes through the borrow held by this view.
@@ -1475,7 +1517,7 @@ impl FixedFieldKind {
         let offset = quote!((#offset));
         let field_mut_ident = format_ident!("{}_mut", field_ident);
 
-        let guard = quote!(__WheelsStorage::RefMut<'a>);
+        let guard = quote!(__WheelsGuard);
         let flexible_slot =
             quote!(::wheels::layout::FlexibleOptionBytes::new(&mut self.borrowed, #offset));
         let (handle, field) = match self {
