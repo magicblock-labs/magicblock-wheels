@@ -1477,13 +1477,13 @@ impl FieldLayout {
                     (OptionalKind::Tagged, AccessMode::Copy) => Ok(quote! {
                         #[inline(always)]
                         pub fn #field_ident(&self) -> core::option::Option<#ty> {
-                            if #tag == 0 { None } else { Some(#return_expr) }
+                            if #tag == 0 { None } else { Some({ #return_expr }) }
                         }
                     }),
                     (OptionalKind::Tagged, AccessMode::Ref) => Ok(quote! {
                         #[inline(always)]
                         pub fn #field_ident(&self) -> core::option::Option<&#ty> {
-                            if #tag == 0 { None } else { Some(#return_expr) }
+                            if #tag == 0 { None } else { Some({ #return_expr }) }
                         }
                     }),
                     (OptionalKind::Implicit(bit_index), AccessMode::Copy) => {
@@ -1492,7 +1492,7 @@ impl FieldLayout {
                             #[inline(always)]
                             pub fn #field_ident(&self) -> core::option::Option<#ty> {
                                 if #struct_name::__implicit_option_present_for_len(self.bytes.len(), #bit_index) {
-                                    Some(#return_expr)
+                                    Some({ #return_expr })
                                 } else {
                                     None
                                 }
@@ -1505,7 +1505,7 @@ impl FieldLayout {
                             #[inline(always)]
                             pub fn #field_ident(&self) -> core::option::Option<&#ty> {
                                 if #struct_name::__implicit_option_present_for_len(self.bytes.len(), #bit_index) {
-                                    Some(#return_expr)
+                                    Some({ #return_expr })
                                 } else {
                                     None
                                 }
@@ -2721,36 +2721,36 @@ fn variable_getter_tokens(
     let ty = value.ty();
     match value.access_mode() {
         AccessMode::Copy => match value {
-            FixedValueKind::Bool { .. } => Ok(quote!({
+            FixedValueKind::Bool { .. } => Ok(quote! {
                 // SAFETY: decoding validated this fixed-width field.
                 unsafe { *self.bytes.as_ptr().add(#offset) != 0 }
-            })),
-            FixedValueKind::Integer { size: 1, .. } => Ok(quote!({
+            }),
+            FixedValueKind::Integer { size: 1, .. } => Ok(quote! {
                 // SAFETY: decoding validated this one-byte field.
                 unsafe { *self.bytes.as_ptr().add(#offset).cast::<#ty>() }
-            })),
-            FixedValueKind::Integer { .. } => Ok(quote!({
+            }),
+            FixedValueKind::Integer { .. } => Ok(quote! {
                 // SAFETY: decoding validated this fixed-width field.
                 unsafe {
                     core::ptr::read_unaligned(self.bytes.as_ptr().add(#offset).cast::<#ty>())
                 }
-            })),
-            FixedValueKind::Array { .. } => Ok(quote!({
+            }),
+            FixedValueKind::Array { .. } => Ok(quote! {
                 // SAFETY: decoding validated this fixed-width field.
                 unsafe {
                     core::ptr::read_unaligned(self.bytes.as_ptr().add(#offset).cast::<#ty>())
                 }
-            })),
+            }),
             FixedValueKind::Pubkey { .. } => Err(syn::Error::new_spanned(
                 ty,
                 format!("Pubkey fields are borrowed by {LAYOUT_NAME}"),
             )),
         },
-        AccessMode::Ref => Ok(quote!({
+        AccessMode::Ref => Ok(quote! {
             // SAFETY: decoding validated this field's bounds and alignment. The
             // field type is `Pod`, so every encoded bit pattern is valid.
             unsafe { &*self.bytes.as_ptr().add(#offset).cast::<#ty>() }
-        })),
+        }),
     }
 }
 
