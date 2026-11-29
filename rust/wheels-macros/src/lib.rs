@@ -348,6 +348,17 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     `N` bytes. For `N = 8`, the supported Vec length is still capped at
 ///     `u32::MAX`.
 ///
+///   - `#[remainder]`
+///
+///     - Optional, field-type: final `Vec<T>` where `T` is a supported
+///       fixed-value element type.
+///     - Stores no length header. Every byte after the fixed prefix belongs to
+///       the vector.
+///     - The remaining byte count must be a whole number of elements and must
+///       satisfy the element type's alignment.
+///     - Because the field consumes the complete input, the layout implements
+///       exact `Decodable` but not `PrefixDecodable`.
+///
 ///   - `#[element_size = fixed | variable]`
 ///
 ///     - Mandatory: yes, field-type: `Vec<T>` where `T` is a user-defined

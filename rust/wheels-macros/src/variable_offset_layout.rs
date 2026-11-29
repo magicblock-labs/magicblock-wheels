@@ -12,7 +12,13 @@ use syn::{
     ItemStruct, Lit, Meta, Token, Type,
 };
 
-const FIELD_ATTRIBUTES: &[&str] = &["capacity", "extendable", "flexible", "element_size"];
+const FIELD_ATTRIBUTES: &[&str] = &[
+    "capacity",
+    "extendable",
+    "flexible",
+    "remainder",
+    "element_size",
+];
 const LAYOUT_NAME: &str = "variable_offset_layout";
 const UNSUPPORTED_FIELD_MESSAGE: &str =
     "variable_offset_layout fields must be bool, Pubkey, integer primitives, fixed-size arrays of integer primitives, or tagged Option<T> where T implements FixedSizeLayout";
@@ -96,8 +102,17 @@ pub(crate) fn expand_variable_offset_layout(
     let field_layouts = fields
         .named
         .iter()
-        .map(|field| parse_field_layout(field, args.option_encoding, &mut implicit_option_index))
+        .enumerate()
+        .map(|(index, field)| {
+            parse_field_layout(
+                field,
+                index + 1 == fields.named.len(),
+                args.option_encoding,
+                &mut implicit_option_index,
+            )
+        })
         .collect::<syn::Result<Vec<_>>>()?;
+    let has_remainder = matches!(field_layouts.last(), Some(FieldLayout::RemainderVec { .. }));
 
     validate_struct_options(struct_name, &fields.named, &field_layouts, &args)?;
     validate_borrowed_field_alignment(struct_name, &fields.named, &field_layouts, &args)?;
@@ -224,6 +239,11 @@ pub(crate) fn expand_variable_offset_layout(
         }
     }
 
+    if has_remainder {
+        max_datalen = None;
+        max_datalen_expr = quote!(usize::MAX);
+    }
+
     let where_clause = impl_where_clause(&where_bounds);
     let fixed_prefix_len = fixed_prefix_len.unwrap_or(offset);
     let fixed_prefix_len_lit = usize_lit(fixed_prefix_len);
@@ -277,6 +297,7 @@ pub(crate) fn expand_variable_offset_layout(
             impl ::wheels::layout::Decodable for #struct_name {
                 type View<'a> = #view_name<'a>;
 
+                #[inline(always)]
                 fn decode<'a>(
                     bytes: &'a [u8]
                 ) -> core::result::Result<Self::View<'a>, ::wheels::DataLayoutError> {
@@ -288,11 +309,26 @@ pub(crate) fn expand_variable_offset_layout(
                 }
             }
         }
+    } else if has_remainder {
+        quote! {
+            impl ::wheels::layout::Decodable for #struct_name {
+                type View<'a> = #view_name<'a>;
+
+                #[inline(always)]
+                fn decode<'a>(
+                    bytes: &'a [u8]
+                ) -> core::result::Result<Self::View<'a>, ::wheels::DataLayoutError> {
+                    let (_, field_offsets) = Self::__validate_prefix(bytes)?;
+                    Ok(#view_name { bytes, field_offsets })
+                }
+            }
+        }
     } else {
         quote! {
             impl ::wheels::layout::PrefixDecodable for #struct_name {
                 type View<'a> = #view_name<'a>;
 
+                #[inline(always)]
                 fn decode_prefix<'a>(
                     bytes: &'a [u8]
                 ) -> core::result::Result<(Self::View<'a>, &'a [u8]), ::wheels::DataLayoutError> {
@@ -336,6 +372,7 @@ pub(crate) fn expand_variable_offset_layout(
 
             #public_len_const
 
+            #[inline(always)]
             fn __validate_prefix(
                 bytes: &[u8],
             ) -> core::result::Result<
@@ -489,6 +526,11 @@ enum FieldLayout {
         elem: VecElementKind,
         flexible: Flexible,
     },
+
+    /// A final vector whose elements occupy the complete remaining buffer.
+    ///
+    /// - `#[remainder] payload: Vec<u8>` stores no length header.
+    RemainderVec { elem: FixedValueKind },
 }
 
 /// How a variable-offset layout reads the elements of a vector.
@@ -600,6 +642,9 @@ impl FieldLayout {
                     ),
                 ))
             }
+            Self::RemainderVec { .. } => {
+                Err(((quote!(0usize), Some(0)), (quote!(usize::MAX), None)))
+            }
         }
     }
 
@@ -668,6 +713,19 @@ impl FieldLayout {
                             len += #len_width + field_len * #elem_size;
                         }
                     }
+                }
+            }
+            Self::RemainderVec { elem } => {
+                let elem_size = elem.size_expr();
+                quote! {
+                    len = len
+                        .checked_add(
+                            self.#field_ident
+                                .len()
+                                .checked_mul(#elem_size)
+                                .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)?,
+                        )
+                        .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)?;
                 }
             }
         }
@@ -913,6 +971,45 @@ impl FieldLayout {
                     }
                 }
             }
+            Self::RemainderVec { elem } => {
+                let elem_size = usize_lit(elem.size());
+                let alignment_check = if elem.align() > 1 {
+                    let elem_align = usize_lit(elem.align());
+                    quote! {
+                        if offset != bytes.len() && offset % #elem_align != 0 {
+                            ::pinocchio_log::log!(
+                                "Invalid alignment for field {}: element data starts at offset {}, expected {}-byte alignment",
+                                #field_name,
+                                offset,
+                                #elem_align,
+                            );
+                            return Err(::wheels::DataLayoutError::InvalidFieldAlignment);
+                        }
+                    }
+                } else {
+                    quote!()
+                };
+                let element_width_check = if elem.size() == 1 {
+                    quote!()
+                } else {
+                    quote! {
+                        if !(bytes.len() - offset).is_multiple_of(#elem_size) {
+                            ::pinocchio_log::log!(
+                                "Invalid remainder for field {}: {} bytes do not contain whole {}-byte elements",
+                                #field_name,
+                                bytes.len() - offset,
+                                #elem_size,
+                            );
+                            return Err(::wheels::DataLayoutError::TruncatedVectorPayload);
+                        }
+                    }
+                };
+                quote! {
+                    #alignment_check
+                    #element_width_check
+                    offset = bytes.len();
+                }
+            }
         }
     }
 
@@ -1077,6 +1174,17 @@ impl FieldLayout {
                     }
                 }
             }
+            Self::RemainderVec { elem } => {
+                let elem_size = elem.size_expr();
+                quote! {
+                    let end = offset + self.#field_ident.len() * #elem_size;
+                    if !self.#field_ident.is_empty() {
+                        bytes[offset..end]
+                            .copy_from_slice(::bytemuck::cast_slice(self.#field_ident.as_slice()));
+                    }
+                    offset = end;
+                }
+            }
         }
     }
 
@@ -1104,6 +1212,14 @@ impl FieldLayout {
                         quote!(#ty: ::wheels::layout::Encodable + ::wheels::layout::PrefixDecodable + ::wheels::layout::LayoutBounds),
                     ),
                     _ => None,
+                }
+            }
+            Self::RemainderVec { elem } => {
+                if elem.needs_pod_bound() {
+                    let ty = elem.ty();
+                    Some(quote!(#ty: ::bytemuck::Pod))
+                } else {
+                    None
                 }
             }
         }
@@ -1519,12 +1635,47 @@ impl FieldLayout {
                     }),
                 }
             }
+            Self::RemainderVec { elem } => {
+                let elem_ty = elem.ty();
+                let elem_size = elem.size_expr();
+                let start_expr = field_offset.view_expr();
+                let payload_len = if elem.size() == 1 {
+                    quote!(self.bytes.len() - start)
+                } else {
+                    quote!((self.bytes.len() - start) / #elem_size)
+                };
+                let empty = if elem.align() > 1 {
+                    quote! {
+                        if start == self.bytes.len() {
+                            return &[];
+                        }
+                    }
+                } else {
+                    quote!()
+                };
+                Ok(quote! {
+                    #[inline(always)]
+                    pub fn #field_ident(&self) -> &'a [#elem_ty] {
+                        let start = #start_expr;
+                        #empty
+                        // SAFETY: decoding validated the remainder's element
+                        // width and alignment.
+                        unsafe {
+                            core::slice::from_raw_parts(
+                                self.bytes.as_ptr().add(start).cast::<#elem_ty>(),
+                                #payload_len,
+                            )
+                        }
+                    }
+                })
+            }
         }
     }
 }
 
 fn parse_field_layout(
     field: &syn::Field,
+    is_last: bool,
     option_encoding: StructOptionEncoding,
     implicit_option_index: &mut usize,
 ) -> syn::Result<FieldLayout> {
@@ -1537,6 +1688,33 @@ fn parse_field_layout(
                 field,
                 "Vec<bool> is not supported by variable_offset_layout",
             ));
+        }
+        if attribute.remainder {
+            if !is_last {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "#[remainder] is supported only on the final field",
+                ));
+            }
+            if attribute.flexible.is_some() || attribute.element_size.is_some() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "#[remainder] cannot be combined with #[flexible = N] or #[element_size = ...]",
+                ));
+            }
+            let elem = parse_value_kind(elem_ty, UNSUPPORTED_FIELD_MESSAGE).map_err(|_| {
+                syn::Error::new_spanned(
+                    elem_ty,
+                    "#[remainder] currently supports only built-in fixed-value Vec elements",
+                )
+            })?;
+            if elem.size() == 0 {
+                return Err(syn::Error::new_spanned(
+                    elem_ty,
+                    "#[remainder] does not support zero-sized Vec elements",
+                ));
+            }
+            return Ok(FieldLayout::RemainderVec { elem });
         }
         let len_width = attribute.flexible.ok_or_else(|| {
             syn::Error::new_spanned(
@@ -1587,7 +1765,7 @@ fn parse_field_layout(
     if !attribute.is_empty() {
         return Err(syn::Error::new_spanned(
             field,
-            "`#[flexible = N]` and `#[element_size = ...]` are only applicable on Vec fields",
+            "`#[flexible = N]`, `#[remainder]`, and `#[element_size = ...]` are only applicable on Vec fields",
         ));
     }
 
@@ -1774,7 +1952,13 @@ fn validate_struct_options(
     if let Some(field) = fields
         .iter()
         .zip(layouts.iter())
-        .find_map(|(field, layout)| matches!(layout, FieldLayout::Vec { .. }).then_some(field))
+        .find_map(|(field, layout)| {
+            matches!(
+                layout,
+                FieldLayout::Vec { .. } | FieldLayout::RemainderVec { .. }
+            )
+            .then_some(field)
+        })
     {
         return Err(syn::Error::new_spanned(
             field,
@@ -1933,7 +2117,7 @@ fn exact_data_lens(layouts: &[FieldLayout]) -> Option<Vec<usize>> {
                 OptionalKind::Implicit(_) => BTreeSet::from([0, value.size()]),
             },
             FieldLayout::FixedLayoutOption { .. } => return None,
-            FieldLayout::Vec { .. } => return None,
+            FieldLayout::Vec { .. } | FieldLayout::RemainderVec { .. } => return None,
         };
 
         let mut next = BTreeSet::new();
@@ -2274,6 +2458,12 @@ fn borrowed_requirement(layout: &FieldLayout) -> Option<BorrowedRequirement> {
                 align,
                 len_width: flexible.len_width,
             }),
+        FieldLayout::RemainderVec { elem } => {
+            (elem.align() > 1).then(|| BorrowedRequirement::Vec {
+                align: elem.align(),
+                len_width: 0,
+            })
+        }
     }
 }
 
@@ -2339,6 +2529,13 @@ fn possible_len_residues(layout: &FieldLayout, modulus: usize) -> BTreeSet<usize
             }
             residues
         }
+        FieldLayout::RemainderVec { elem } => {
+            let elem_size = elem.size();
+            let period = modulus / gcd(modulus, elem_size);
+            (0..period)
+                .map(|count| (count * elem_size) % modulus)
+                .collect()
+        }
     }
 }
 
@@ -2368,12 +2565,13 @@ impl Flexible {
 #[derive(Clone, Copy, Debug, Default)]
 struct FieldAttributes {
     flexible: Option<usize>,
+    remainder: bool,
     element_size: Option<ElementSize>,
 }
 
 impl FieldAttributes {
     fn is_empty(self) -> bool {
-        self.flexible.is_none() && self.element_size.is_none()
+        self.flexible.is_none() && !self.remainder && self.element_size.is_none()
     }
 }
 
@@ -2427,6 +2625,20 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<FieldAttributes> {
                     ));
                 }
             };
+        } else if attr.path().is_ident("remainder") {
+            if attributes.remainder {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "Multiple `remainder` attributes on a single field are not supported",
+                ));
+            }
+            if !matches!(&attr.meta, syn::Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "remainder must use the form `#[remainder]`",
+                ));
+            }
+            attributes.remainder = true;
         } else if attr.path().is_ident("extendable") {
             return Err(syn::Error::new_spanned(
                 attr,
