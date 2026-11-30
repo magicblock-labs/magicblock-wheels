@@ -1,6 +1,27 @@
 /// Require left `&Address` == right `&Address`.
 #[macro_export]
 macro_rules! require_eq_keys {
+    (@no_key_logs; $key1:expr, $key2:expr, $error:expr) => {{
+        if !pinocchio::address::address_eq($key1, $key2) {
+            #[cold]
+            #[inline(never)]
+            fn require_eq_keys_failed() {
+                pinocchio_log::logger::log_message(
+                    concat!(
+                        "require_eq_keys!(",
+                        stringify!($key1),
+                        ", ",
+                        stringify!($key2),
+                        ") failed."
+                    )
+                    .as_bytes(),
+                );
+            }
+
+            require_eq_keys_failed();
+            return Err($error.into());
+        }
+    }};
     ( $key1:expr, $key2:expr, $error:expr) => {{
         if !pinocchio::address::address_eq($key1, $key2) {
             #[cold]
