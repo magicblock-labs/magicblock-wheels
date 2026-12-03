@@ -1,4 +1,9 @@
 /// Require left `&Address` == right `&Address`.
+///
+/// Use the standard form by default so failures log both key values. The
+/// `@no_key_logs` form removes those diagnostics and should be reserved for
+/// measured, extremely compute-sensitive paths, such as instructions targeting
+/// less than 500 CU, where the logging cost materially affects the budget.
 #[macro_export]
 macro_rules! require_eq_keys {
     (@no_key_logs; $key1:expr, $key2:expr, $error:expr) => {{
