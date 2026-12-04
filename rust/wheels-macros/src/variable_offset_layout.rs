@@ -2501,10 +2501,9 @@ fn variable_getter_tokens(
             })),
             FixedValueKind::Integer { .. } => Ok(quote!({
                 // SAFETY: decoding validated this fixed-width field.
-                let value = unsafe {
+                unsafe {
                     core::ptr::read_unaligned(self.bytes.as_ptr().add(#offset).cast::<#ty>())
-                };
-                <#ty>::from_le(value)
+                }
             })),
             FixedValueKind::Array { .. } => Ok(quote!({
                 // SAFETY: decoding validated this fixed-width field.
@@ -2559,7 +2558,7 @@ fn validated_len_expr(
         let raw = unsafe {
             core::ptr::read_unaligned((#bytes_expr).as_ptr().add(#offset_expr).cast::<#integer>())
         };
-        <usize as core::convert::TryFrom<#integer>>::try_from(<#integer>::from_le(raw))
+        <usize as core::convert::TryFrom<#integer>>::try_from(raw)
             .expect("validated len header")
     }
     }
