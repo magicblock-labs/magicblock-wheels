@@ -2011,10 +2011,9 @@ fn getter_tokens(
             })),
             FixedValueKind::Integer { .. } => Ok(quote!({
                 // SAFETY: this fixed field lies within the validated prefix.
-                let value = unsafe {
+                unsafe {
                     core::ptr::read_unaligned(self.__prefix_ptr().add(#offset).cast::<#ty>())
-                };
-                <#ty>::from_le(value)
+                }
             })),
             FixedValueKind::Array { .. } => Ok(quote!({
                 // SAFETY: this fixed field lies within the validated prefix.
