@@ -114,10 +114,7 @@ macro_rules! require_some {
             None => {
                 #[cold]
                 #[inline(never)]
-                fn require_failed<E>(error: E) -> pinocchio::error::ProgramError
-                where
-                    E: Into<pinocchio::error::ProgramError>,
-                {
+                fn require_failed<E>(error: impl Into<E>) -> E {
                     error.into()
                 }
 
@@ -136,10 +133,7 @@ macro_rules! require_ok {
             Err(err) => {
                 #[cold]
                 #[inline(never)]
-                fn require_failed<E>(error: E) -> pinocchio::error::ProgramError
-                where
-                    E: Into<pinocchio::error::ProgramError>,
-                {
+                fn require_failed<E>(error: impl Into<E>) -> E {
                     error.into()
                 }
 

@@ -25,7 +25,7 @@ macro_rules! require_owned_by {
                 owner.log();
             }
 
-            require_owned_by_failed($account, $owner);
+            require_owned_by_failed(&$account, $owner);
             return Err(pinocchio::error::ProgramError::InvalidAccountOwner);
         }
     }};
@@ -47,7 +47,7 @@ macro_rules! require_signer {
                 unsafe { account.owner() }.log();
             }
 
-            require_signer_failed($account);
+            require_signer_failed(&$account);
             return Err(pinocchio::error::ProgramError::MissingRequiredSignature);
         }
     }};
