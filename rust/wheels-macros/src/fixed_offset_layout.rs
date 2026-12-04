@@ -297,27 +297,14 @@ pub(crate) fn expand_fixed_offset_layout(
     let (view_fields, view_init, view_bytes, view_prefix_ptr) = if has_trailing_variable_field {
         (
             quote! {
-                prefix: &'a [u8; #struct_name::MIN_DATA_LEN],
-                total_len: usize,
+                bytes: &'a [u8],
             },
             quote! {
                 debug_assert!(bytes.len() >= #struct_name::MIN_DATA_LEN);
-                // SAFETY: the caller guarantees that the validated record contains
-                // the complete fixed prefix.
-                let prefix = unsafe {
-                    &*bytes.as_ptr().cast::<[u8; #struct_name::MIN_DATA_LEN]>()
-                };
-                Self {
-                    prefix,
-                    total_len: bytes.len(),
-                }
+                Self { bytes }
             },
-            quote! {
-                // SAFETY: `prefix` points at the start of the record and
-                // `total_len` was captured from that same validated slice.
-                unsafe { core::slice::from_raw_parts(self.prefix.as_ptr(), self.total_len) }
-            },
-            quote!(self.prefix.as_ptr()),
+            quote!(self.bytes),
+            quote!(self.bytes.as_ptr()),
         )
     } else {
         (
