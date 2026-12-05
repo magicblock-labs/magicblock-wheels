@@ -159,6 +159,10 @@ mod variable_offset_layout;
 ///     for trailing variable-length layouts
 ///   - `pub const OFFSETS: [usize; N]`
 ///     for field start offsets
+///   - `pub const OFFSET_<FIELD_NAME>: usize` for each field's start offset.
+///     For example, `FixedTransferArgs::OFFSET_VALIDATOR` equals `FixedTransferArgs::OFFSETS[1]`.
+///     If your struct already defines a constant for that offset under the same name,
+///     remove the hand-written definition and use the generated one.
 ///
 /// Trait APIs:
 ///   - all layouts implement `Encodable`
