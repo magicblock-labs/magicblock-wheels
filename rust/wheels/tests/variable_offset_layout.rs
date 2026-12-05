@@ -106,6 +106,7 @@ fn remainder_option_borrows_after_a_counted_vector() {
         samples: Option<[u16; 5]>,
     }
 
+    assert_eq!(Args::DATA_LEN_RANGE, (1, 1 + 255 * 2 + 10));
     let mut storage = Aligned([0; 14]);
     for entries in [vec![], vec![[8, 9]]] {
         for samples in [None, Some([1, 2, 3, 4, 5])] {
@@ -165,6 +166,7 @@ fn remainder_option_validates_a_fixed_size_child_at_the_untagged_offset() {
         child: Option<Child>,
     }
 
+    assert_eq!(Child::DATA_LEN, 2);
     assert_eq!(Args::DATA_LEN_RANGE, (1, 1 + Child::DATA_LEN));
     let mut storage = Aligned([0; 4]);
     let bytes = &mut storage.0[1..];
