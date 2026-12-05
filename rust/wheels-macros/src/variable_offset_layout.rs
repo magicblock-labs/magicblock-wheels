@@ -21,7 +21,7 @@ const FIELD_ATTRIBUTES: &[&str] = &[
 ];
 const LAYOUT_NAME: &str = "variable_offset_layout";
 const UNSUPPORTED_FIELD_MESSAGE: &str =
-    "variable_offset_layout fields must be bool, Pubkey, integer primitives, fixed-size arrays of integer primitives, or tagged Option<T> where T implements FixedSizeLayout";
+    "variable_offset_layout fields must be bool, Pubkey, integer primitives, fixed-size arrays of integer primitives, or Option<T> where T implements FixedSizeLayout";
 const MAX_LEN_WIDTH: usize = 8;
 
 /// Builds the encoder, decoder, and read-only view for a variable-offset layout.
@@ -71,7 +71,7 @@ pub(crate) fn expand_variable_offset_layout(
 
     let mut where_bounds = Vec::<proc_macro2::TokenStream>::new();
     let mut view_methods = Vec::new();
-    let mut placement_checks = Vec::new();
+    let mut schema_checks = Vec::new();
     let mut validate_steps = Vec::new();
     let mut encoded_len_steps = Vec::new();
     let mut encode_steps = Vec::new();
@@ -112,7 +112,16 @@ pub(crate) fn expand_variable_offset_layout(
             )
         })
         .collect::<syn::Result<Vec<_>>>()?;
-    let has_remainder = matches!(field_layouts.last(), Some(FieldLayout::RemainderVec { .. }));
+    let has_remainder_vec = matches!(field_layouts.last(), Some(FieldLayout::RemainderVec { .. }));
+    let has_remainder_option = matches!(
+        field_layouts.last(),
+        Some(
+            FieldLayout::Value {
+                optional: OptionalKind::Remainder,
+                ..
+            } | FieldLayout::FixedLayoutOption { tagged: false, .. }
+        )
+    );
 
     validate_struct_options(struct_name, &fields.named, &field_layouts, &args)?;
     validate_borrowed_field_alignment(struct_name, &fields.named, &field_layouts, &args)?;
@@ -126,29 +135,39 @@ pub(crate) fn expand_variable_offset_layout(
         let field_ident = field.ident.as_ref().expect("named field");
         let is_last = index + 1 == field_layouts.len();
 
+        if let FieldLayout::FixedLayoutOption { ty, tagged: false } = field_layout {
+            let doc = format!("Field `{field_ident}`");
+            let message = format!(
+                "#[remainder] Option field `{field_ident}` requires a nonzero encoded payload size"
+            );
+            schema_checks.push(quote! {
+                #[doc = #doc]
+                const _: () = assert!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN > 0, #message);
+            });
+        }
         if args.buffer_offset == BufferOffset::Any {
             match field_layout {
-                FieldLayout::FixedLayoutOption { ty }
+                FieldLayout::FixedLayoutOption { ty, .. }
                 | FieldLayout::Vec {
                     elem:
                         VecElementKind::FixedSizeLayout { ty }
                         | VecElementKind::VariableSizeLayout { ty },
                     ..
-                } => placement_checks.push(any_child_placement_assertion(ty, field_ident)),
+                } => schema_checks.push(any_child_placement_assertion(ty, field_ident)),
                 _ => {}
             }
-        } else if let (BufferOffset::Fixed(base), FieldLayout::FixedLayoutOption { ty }) =
+        } else if let (BufferOffset::Fixed(base), FieldLayout::FixedLayoutOption { ty, tagged }) =
             (args.buffer_offset, field_layout)
         {
-            // Count this child's tag and the earlier headers with all payloads empty.
+            // Count the headers before the child with all earlier payloads empty.
             // Adding an optional value or a vector entry must preserve that offset.
-            let mut header_bytes = 1;
+            let mut header_bytes = usize::from(*tagged);
             let mut preceding_payloads = Vec::new();
             let mut other_fields = Vec::new();
             for field in &field_layouts[..index] {
                 match field {
-                    FieldLayout::FixedLayoutOption { ty } => {
-                        header_bytes += 1;
+                    FieldLayout::FixedLayoutOption { ty, tagged } => {
+                        header_bytes += usize::from(*tagged);
                         preceding_payloads.push(ty);
                     }
                     FieldLayout::Vec {
@@ -168,7 +187,7 @@ pub(crate) fn expand_variable_offset_layout(
             let doc = format!("Field `{field_ident}`");
             let message =
                 format!("field `{field_ident}` places its child at an incompatible buffer offset");
-            placement_checks.push(quote! {
+            schema_checks.push(quote! {
                 #[doc = #doc]
                 const _: () = {
                     use ::core::option::Option::Some;
@@ -239,7 +258,7 @@ pub(crate) fn expand_variable_offset_layout(
         }
     }
 
-    if has_remainder {
+    if has_remainder_vec {
         max_datalen = None;
         max_datalen_expr = quote!(usize::MAX);
     }
@@ -309,7 +328,7 @@ pub(crate) fn expand_variable_offset_layout(
                 }
             }
         }
-    } else if has_remainder {
+    } else if has_remainder_vec || has_remainder_option {
         quote! {
             impl ::wheels::layout::Decodable for #struct_name {
                 type View<'a> = #view_name<'a>;
@@ -364,7 +383,7 @@ pub(crate) fn expand_variable_offset_layout(
     Ok(quote! {
         #emitted_input
         #layout_placement
-        #(#placement_checks)*
+        #(#schema_checks)*
 
         impl #struct_name {
             const __MIN_DATA_LEN: usize = #min_datalen_expr;
@@ -514,10 +533,10 @@ enum FieldLayout {
         optional: OptionalKind,
     },
 
-    /// An option containing a fixed-size child layout. `Some` stores the child after the tag.
+    /// An option containing a fixed-size child layout. A final `#[remainder]` option omits the tag.
     ///
     /// - `config: Option<AccountConfig>`
-    FixedLayoutOption { ty: Type },
+    FixedLayoutOption { ty: Type, tagged: bool },
 
     /// A vector that stores a count followed by exactly that many elements.
     ///
@@ -604,6 +623,9 @@ enum OptionalKind {
     /// The decoder infers which options are present from the record length.
     /// The index identifies this field's bit in the mask computed by the decoder.
     Implicit(usize),
+
+    /// A final `#[remainder]` field is present when bytes remain after the preceding fields.
+    Remainder,
 }
 
 type SlotLen = (proc_macro2::TokenStream, Option<usize>);
@@ -620,14 +642,18 @@ impl FieldLayout {
                         (quote!(1), Some(1)),
                         (quote!((1 + #value_size_expr)), Some(1 + value.size())),
                     )),
-                    OptionalKind::Implicit(_) => {
+                    OptionalKind::Implicit(_) | OptionalKind::Remainder => {
                         Err(((quote!(0), Some(0)), (value_size_expr, Some(value.size()))))
                     }
                 }
             }
-            Self::FixedLayoutOption { ty } => {
-                let value_size = quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN);
-                Err(((quote!(1), Some(1)), (quote!(1 + #value_size), None)))
+            Self::FixedLayoutOption { ty, tagged } => {
+                let header = usize::from(*tagged);
+                let width = quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN);
+                Err((
+                    (quote!(#header), Some(header)),
+                    (quote!(#header + #width), None),
+                ))
             }
             Self::Vec { elem, flexible } => {
                 let elem_size_expr = elem.size_expr();
@@ -659,18 +685,18 @@ impl FieldLayout {
                     OptionalKind::Tagged => quote! {
                         len += if self.#field_ident.is_some() { 1 + #value_size } else { 1 };
                     },
-                    OptionalKind::Implicit(_) => quote! {
+                    OptionalKind::Implicit(_) | OptionalKind::Remainder => quote! {
                         len += if self.#field_ident.is_some() { #value_size } else { 0 };
                     },
                 }
             }
-            Self::FixedLayoutOption { ty } => {
+            Self::FixedLayoutOption { ty, tagged } => {
+                let header = usize::from(*tagged);
                 quote! {
-                    len += if self.#field_ident.is_some() {
-                        1 + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN
-                    } else {
-                        1
-                    };
+                    len += #header;
+                    if self.#field_ident.is_some() {
+                        len += <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
+                    }
                 }
             }
             Self::Vec { elem, flexible } => {
@@ -815,12 +841,15 @@ impl FieldLayout {
                             }
                         }
                     },
+                    OptionalKind::Remainder => {
+                        validate_remainder_option(quote!(#value_size), quote!())
+                    }
                     OptionalKind::Implicit(bit_index) => {
                         let bit_index = usize_lit(*bit_index);
                         quote! {
                             if #struct_name::__implicit_option_present_for_len(bytes.len(), #bit_index) {
+                                // The layout's placement check already proves alignment for this untagged payload.
                                 let data_offset = offset;
-                                #alignment_check
                                 let end = data_offset + #value_size;
                                 if end > bytes.len() {
                                     ::pinocchio_log::log!(
@@ -837,7 +866,11 @@ impl FieldLayout {
                     }
                 }
             }
-            Self::FixedLayoutOption { ty } => quote! {
+            Self::FixedLayoutOption { ty, tagged: false } => validate_remainder_option(
+                quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN),
+                quote!(<#ty as ::wheels::layout::Decodable>::decode(&bytes[offset..])?;),
+            ),
+            Self::FixedLayoutOption { ty, tagged: true } => quote! {
                 if offset >= bytes.len() {
                     ::pinocchio_log::log!(
                         "Missing Option tag for field {} at offset {}",
@@ -1068,7 +1101,7 @@ impl FieldLayout {
                             }
                         },
                     },
-                    OptionalKind::Implicit(_) => match value {
+                    OptionalKind::Implicit(_) | OptionalKind::Remainder => match value {
                         FixedValueKind::Bool { .. } => quote! {
                             if let core::option::Option::Some(value) = &self.#field_ident {
                                 bytes[offset] = u8::from(*value);
@@ -1092,24 +1125,25 @@ impl FieldLayout {
                     },
                 }
             }
-            Self::FixedLayoutOption { ty } => quote! {
-                if let core::option::Option::Some(value) = &self.#field_ident {
-                    bytes[offset] = 1;
-                    let start = offset + 1;
-                    let end = start + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
-                    let remaining = ::wheels::layout::Encodable::encode_to(
-                        value,
-                        &mut bytes[start..end],
-                    )?;
-                    if !remaining.is_empty() {
-                        return Err(::wheels::DataLayoutError::InvalidDataLength);
+            Self::FixedLayoutOption { ty, tagged } => {
+                let write_tag = tagged.then(|| {
+                    quote! {
+                        bytes[offset] = u8::from(self.#field_ident.is_some());
+                        offset += 1;
                     }
-                    offset = end;
-                } else {
-                    bytes[offset] = 0;
-                    offset += 1;
+                });
+                quote! {
+                    #write_tag
+                    if let core::option::Option::Some(value) = &self.#field_ident {
+                        let end = offset + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
+                        let remaining = ::wheels::layout::Encodable::encode_to(value, &mut bytes[offset..end])?;
+                        if !remaining.is_empty() {
+                            return Err(::wheels::DataLayoutError::InvalidDataLength);
+                        }
+                        offset = end;
+                    }
                 }
-            },
+            }
             Self::Vec { elem, flexible } => {
                 let len_width = usize_lit(flexible.len_width);
                 match elem {
@@ -1198,7 +1232,9 @@ impl FieldLayout {
                     None
                 }
             }
-            Self::FixedLayoutOption { ty } => Some(quote!(#ty: ::wheels::layout::FixedSizeLayout)),
+            Self::FixedLayoutOption { ty, .. } => {
+                Some(quote!(#ty: ::wheels::layout::FixedSizeLayout))
+            }
             Self::Vec { elem, .. } => {
                 let ty = elem.ty();
                 match elem {
@@ -1452,7 +1488,9 @@ impl FieldLayout {
                 let access_mode = value.access_mode();
                 let offset_expr = field_offset.view_expr();
                 let data_offset_expr = match optional {
-                    OptionalKind::No | OptionalKind::Implicit(_) => offset_expr.clone(),
+                    OptionalKind::No | OptionalKind::Implicit(_) | OptionalKind::Remainder => {
+                        offset_expr.clone()
+                    }
                     OptionalKind::Tagged => quote!(#offset_expr + 1usize),
                 };
                 let return_expr = variable_getter_tokens(value, data_offset_expr)?;
@@ -1486,6 +1524,19 @@ impl FieldLayout {
                             if #tag == 0 { None } else { Some({ #return_expr }) }
                         }
                     }),
+                    (OptionalKind::Remainder, mode) => {
+                        let ty = match mode {
+                            AccessMode::Copy => quote!(#ty),
+                            AccessMode::Ref => quote!(&#ty),
+                        };
+                        Ok(quote! {
+                            #[inline(always)]
+                            pub fn #field_ident(&self) -> core::option::Option<#ty> {
+                                use core::option::Option::{None, Some};
+                                if #offset_expr == self.bytes.len() { None } else { Some({ #return_expr }) }
+                            }
+                        })
+                    }
                     (OptionalKind::Implicit(bit_index), AccessMode::Copy) => {
                         let bit_index = usize_lit(bit_index);
                         Ok(quote! {
@@ -1514,8 +1565,17 @@ impl FieldLayout {
                     }
                 }
             }
-            Self::FixedLayoutOption { ty } => {
+            Self::FixedLayoutOption { ty, tagged } => {
                 let offset_expr = field_offset.view_expr();
+                let header = usize::from(*tagged);
+                let absent = if *tagged {
+                    quote! {
+                        // SAFETY: decoding validated this option tag.
+                        unsafe { *self.bytes.as_ptr().add(offset) == 0 }
+                    }
+                } else {
+                    quote!(offset == self.bytes.len())
+                };
                 Ok(quote! {
                     #[inline(always)]
                     pub fn #field_ident(
@@ -1524,11 +1584,9 @@ impl FieldLayout {
                         <#ty as ::wheels::layout::Decodable>::View<'a>,
                     > {
                         let offset = #offset_expr;
-                        // SAFETY: decoding validated this option tag.
-                        if unsafe { *self.bytes.as_ptr().add(offset) } == 0 {
-                            return None;
-                        }
-                        let start = offset + 1;
+                        use core::option::Option::{None, Some};
+                        if #absent { return None; }
+                        let start = offset + #header;
                         let end = start + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
                         Some(
                             <#ty as ::wheels::layout::Decodable>::decode(
@@ -1673,6 +1731,22 @@ impl FieldLayout {
     }
 }
 
+/// An empty tail is None. A present value must occupy exactly its fixed encoded width.
+fn validate_remainder_option(
+    width: proc_macro2::TokenStream,
+    validate_value: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    quote! {
+        if offset != bytes.len() {
+            if bytes.len() - offset != #width {
+                return Err(::wheels::DataLayoutError::InvalidDataLength);
+            }
+            #validate_value
+            offset = bytes.len();
+        }
+    }
+}
+
 fn parse_field_layout(
     field: &syn::Field,
     is_last: bool,
@@ -1681,6 +1755,20 @@ fn parse_field_layout(
 ) -> syn::Result<FieldLayout> {
     let ty = &field.ty;
     let attribute = parse_field_attr(field)?;
+    if attribute.remainder {
+        if !is_last {
+            return Err(syn::Error::new_spanned(
+                field,
+                "#[remainder] is supported only on the final field",
+            ));
+        }
+        if attribute.flexible.is_some() || attribute.element_size.is_some() {
+            return Err(syn::Error::new_spanned(
+                field,
+                "#[remainder] cannot be combined with #[flexible = N] or #[element_size = ...]",
+            ));
+        }
+    }
 
     if let Some(elem_ty) = vec_inner(ty, LAYOUT_NAME)? {
         if is_bool(elem_ty) {
@@ -1690,18 +1778,6 @@ fn parse_field_layout(
             ));
         }
         if attribute.remainder {
-            if !is_last {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "#[remainder] is supported only on the final field",
-                ));
-            }
-            if attribute.flexible.is_some() || attribute.element_size.is_some() {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "#[remainder] cannot be combined with #[flexible = N] or #[element_size = ...]",
-                ));
-            }
             let elem = parse_value_kind(elem_ty, UNSUPPORTED_FIELD_MESSAGE).map_err(|_| {
                 syn::Error::new_spanned(
                     elem_ty,
@@ -1762,10 +1838,10 @@ fn parse_field_layout(
         return Ok(FieldLayout::Vec { elem, flexible });
     }
 
-    if !attribute.is_empty() {
+    if attribute.flexible.is_some() || attribute.element_size.is_some() {
         return Err(syn::Error::new_spanned(
             field,
-            "`#[flexible = N]`, `#[remainder]`, and `#[element_size = ...]` are only applicable on Vec fields",
+            "`#[flexible = N]` and `#[element_size = ...]` are only applicable on Vec fields",
         ));
     }
 
@@ -1784,9 +1860,14 @@ fn parse_field_layout(
         }
 
         return match parse_value_kind(inner, UNSUPPORTED_FIELD_MESSAGE) {
+            Ok(value) if attribute.remainder && value.size() == 0 => Err(syn::Error::new_spanned(
+                inner,
+                "#[remainder] Option requires a nonzero encoded payload size",
+            )),
             Ok(value) => Ok(FieldLayout::Value {
                 value,
                 optional: match option_encoding {
+                    StructOptionEncoding::Tagged if attribute.remainder => OptionalKind::Remainder,
                     StructOptionEncoding::Tagged => OptionalKind::Tagged,
                     StructOptionEncoding::Implicit => {
                         let index = *implicit_option_index;
@@ -1796,7 +1877,10 @@ fn parse_field_layout(
                 },
             }),
             Err(_) if option_encoding == StructOptionEncoding::Tagged => {
-                Ok(FieldLayout::FixedLayoutOption { ty: inner.clone() })
+                Ok(FieldLayout::FixedLayoutOption {
+                    ty: inner.clone(),
+                    tagged: !attribute.remainder,
+                })
             }
             Err(_) => Err(syn::Error::new_spanned(
                 field,
@@ -2114,7 +2198,9 @@ fn exact_data_lens(layouts: &[FieldLayout]) -> Option<Vec<usize>> {
             FieldLayout::Value { value, optional } => match optional {
                 OptionalKind::No => BTreeSet::from([value.size()]),
                 OptionalKind::Tagged => BTreeSet::from([1, 1 + value.size()]),
-                OptionalKind::Implicit(_) => BTreeSet::from([0, value.size()]),
+                OptionalKind::Implicit(_) | OptionalKind::Remainder => {
+                    BTreeSet::from([0, value.size()])
+                }
             },
             FieldLayout::FixedLayoutOption { .. } => return None,
             FieldLayout::Vec { .. } | FieldLayout::RemainderVec { .. } => return None,
@@ -2513,7 +2599,9 @@ fn possible_len_residues(layout: &FieldLayout, modulus: usize) -> BTreeSet<usize
         FieldLayout::Value { value, optional } => match optional {
             OptionalKind::No => BTreeSet::from([value.size() % modulus]),
             OptionalKind::Tagged => BTreeSet::from([1 % modulus, (1 + value.size()) % modulus]),
-            OptionalKind::Implicit(_) => BTreeSet::from([0, value.size() % modulus]),
+            OptionalKind::Implicit(_) | OptionalKind::Remainder => {
+                BTreeSet::from([0, value.size() % modulus])
+            }
         },
         FieldLayout::FixedLayoutOption { .. } => (0..modulus).collect(),
         FieldLayout::Vec { elem, flexible } => {
@@ -2896,6 +2984,34 @@ mod tests {
     }
 
     #[test]
+    fn remainder_options_require_a_final_field_and_nonzero_width() {
+        for (item, message) in [
+            (
+                parse_quote!(
+                    struct Args {
+                        #[remainder]
+                        value: Option<u16>,
+                        next: u8,
+                    }
+                ),
+                "only on the final field",
+            ),
+            (
+                parse_quote!(
+                    struct Args {
+                        #[remainder]
+                        value: Option<[u8; 0]>,
+                    }
+                ),
+                "nonzero encoded payload size",
+            ),
+        ] {
+            let err = expand_variable_offset_layout("buffer_offset = any", &item).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
     fn variable_offset_layout_rejects_implicit_with_vec() {
         let item: syn::ItemStruct = parse_quote! {
             struct Args {
@@ -2919,6 +3035,7 @@ mod tests {
             struct Args {
                 first: Option<u8>,
                 second: Option<u16>,
+                #[remainder]
                 third: Option<[u8; 3]>,
             }
         };
