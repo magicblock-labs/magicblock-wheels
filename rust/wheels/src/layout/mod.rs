@@ -344,7 +344,9 @@ pub use extendable_vec::{
 };
 pub use fixed_capacity_vec::FixedCapacityVec;
 pub use fixed_slice::{FixedLayoutSlice, FixedLayoutSliceIter};
-pub use storage::{LayoutStorage, LayoutStorageMut, LayoutWriteGuard, MaxLenStorage};
+pub use storage::{
+    LayoutStorage, LayoutStorageMut, LayoutStorageMutUnchecked, LayoutWriteGuard, MaxLenStorage,
+};
 pub use value_mut::{
     FixedLayoutOptionMut, FlexibleLayoutOptionMut, FlexibleOptionBytes, LayoutBoolMut,
     LayoutBoolOptionMut, LayoutCopyMut, LayoutOptionMut,

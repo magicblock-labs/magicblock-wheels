@@ -43,6 +43,25 @@ pub trait LayoutStorageMut: LayoutStorage {
     }
 }
 
+/// Opt-in unchecked access to mutable layout storage.
+///
+/// This is intended for hot paths that establish exclusivity through protocol
+/// invariants instead of the storage's runtime borrow tracking.
+pub trait LayoutStorageMutUnchecked: LayoutStorageMut {
+    type UncheckedRefMut<'a>: LayoutWriteGuard
+    where
+        Self: 'a;
+
+    /// Acquires mutable storage without consulting its runtime borrow state.
+    ///
+    /// # Safety
+    ///
+    /// No other reference to the same backing bytes may overlap the returned
+    /// guard's lifetime, including references obtained through duplicate
+    /// account entries.
+    unsafe fn borrow_data_mut_unchecked(&self) -> Self::UncheckedRefMut<'_>;
+}
+
 /// Exclusive access to the bytes held by a mutable layout view.
 pub trait LayoutWriteGuard: DerefMut<Target = [u8]> {
     /// Resizes to the exact length and preserves the common prefix. If the
@@ -99,6 +118,7 @@ impl LayoutStorageMut for pinocchio::account::AccountView {
     where
         Self: 'a;
 
+    #[inline(always)]
     fn borrow_data_mut(&self) -> Result<Self::RefMut<'_>, ProgramError> {
         Ok(AccountWriteGuard {
             account: self,
@@ -111,6 +131,22 @@ impl LayoutStorageMut for pinocchio::account::AccountView {
     }
 }
 
+impl LayoutStorageMutUnchecked for pinocchio::account::AccountView {
+    type UncheckedRefMut<'a>
+        = UncheckedAccountWriteGuard<'a>
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    unsafe fn borrow_data_mut_unchecked(&self) -> Self::UncheckedRefMut<'_> {
+        UncheckedAccountWriteGuard {
+            account: self,
+            // SAFETY: this method forwards its documented requirements.
+            borrowed: Some(unsafe { self.borrow_unchecked_mut() }),
+        }
+    }
+}
+
 /// Exclusive account data borrow used by a mutable layout view.
 pub struct AccountWriteGuard<'a> {
     account: &'a pinocchio::account::AccountView,
@@ -120,16 +156,20 @@ pub struct AccountWriteGuard<'a> {
 impl Deref for AccountWriteGuard<'_> {
     type Target = [u8];
 
+    #[inline(always)]
     fn deref(&self) -> &[u8] {
-        self.borrowed.as_deref().expect("account data is borrowed")
+        // SAFETY: `borrowed` is `None` only inside `resize`, while the old
+        // account borrow is released and before its replacement is installed.
+        unsafe { self.borrowed.as_deref().unwrap_unchecked() }
     }
 }
 
 impl DerefMut for AccountWriteGuard<'_> {
+    #[inline(always)]
     fn deref_mut(&mut self) -> &mut [u8] {
-        self.borrowed
-            .as_deref_mut()
-            .expect("account data is borrowed")
+        // SAFETY: `borrowed` is `None` only inside `resize`, while the old
+        // account borrow is released and before its replacement is installed.
+        unsafe { self.borrowed.as_deref_mut().unwrap_unchecked() }
     }
 }
 
@@ -149,6 +189,45 @@ impl LayoutWriteGuard for AccountWriteGuard<'_> {
                 .try_borrow_mut()
                 .expect("exclusive account access"),
         );
+        result
+    }
+}
+
+/// Exclusive account-data access without runtime borrow tracking.
+pub struct UncheckedAccountWriteGuard<'a> {
+    account: &'a pinocchio::account::AccountView,
+    borrowed: Option<&'a mut [u8]>,
+}
+
+impl Deref for UncheckedAccountWriteGuard<'_> {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `borrowed` is `None` only inside `resize`.
+        unsafe { self.borrowed.as_deref().unwrap_unchecked() }
+    }
+}
+
+impl DerefMut for UncheckedAccountWriteGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `borrowed` is `None` only inside `resize`.
+        unsafe { self.borrowed.as_deref_mut().unwrap_unchecked() }
+    }
+}
+
+impl LayoutWriteGuard for UncheckedAccountWriteGuard<'_> {
+    fn resize(&mut self, new_len: usize) -> Result<(), ProgramError> {
+        if new_len == self.len() {
+            return Ok(());
+        }
+
+        self.borrowed = None;
+        let result = self.account.resize(new_len);
+        // SAFETY: the guard's constructor requires exclusive account-data
+        // access for its complete lifetime, including after a resize.
+        self.borrowed = Some(unsafe { self.account.borrow_unchecked_mut() });
         result
     }
 }
@@ -243,6 +322,26 @@ where
             return Err(DataLayoutError::LengthExceedsCapacity.into());
         }
         bytes.resize(target)
+    }
+}
+
+impl<Storage> LayoutStorageMutUnchecked for MaxLenStorage<'_, Storage>
+where
+    Storage: LayoutStorageMutUnchecked + ?Sized,
+{
+    type UncheckedRefMut<'a>
+        = MaxLenWriteGuard<Storage::UncheckedRefMut<'a>>
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    unsafe fn borrow_data_mut_unchecked(&self) -> Self::UncheckedRefMut<'_> {
+        MaxLenWriteGuard {
+            // SAFETY: this method forwards its documented requirements.
+            borrowed: unsafe { self.storage.borrow_data_mut_unchecked() },
+            max_data_len: self.max_data_len,
+            resize_step: self.resize_step,
+        }
     }
 }
 
