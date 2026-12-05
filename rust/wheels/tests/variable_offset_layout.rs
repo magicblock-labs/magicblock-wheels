@@ -71,6 +71,124 @@ fn variable_layout_uses_the_commit_payload_remainder_without_padding_or_header()
 }
 
 #[test]
+fn remainder_option_uses_exact_payload_width() {
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Args {
+        version: u8,
+        #[remainder]
+        value: Option<u16>,
+    }
+
+    assert_eq!(Args::DATA_LENS, [1, 3]);
+    for (value, expected) in [
+        (None, &[7][..]),
+        (Some(0), &[7, 0, 0]),
+        (Some(42), &[7, 42, 0]),
+    ] {
+        assert_eq!(Args { version: 7, value }.encode().unwrap(), expected);
+        assert_eq!(Args::decode(expected).unwrap().value(), value);
+    }
+    for bytes in [&[7, 42][..], &[7, 42, 0, 0]] {
+        assert_eq!(
+            Args::decode(bytes).unwrap_err(),
+            DataLayoutError::InvalidDataLength
+        );
+    }
+}
+
+#[test]
+fn remainder_option_borrows_after_a_counted_vector() {
+    #[variable_offset_layout(buffer_offset = 1)]
+    struct Args {
+        #[flexible = 1]
+        entries: Vec<[u8; 2]>,
+        #[remainder]
+        samples: Option<[u16; 5]>,
+    }
+
+    let mut storage = Aligned([0; 14]);
+    for entries in [vec![], vec![[8, 9]]] {
+        for samples in [None, Some([1, 2, 3, 4, 5])] {
+            let args = Args {
+                entries: entries.clone(),
+                samples,
+            };
+            let len = args.encoded_len().unwrap();
+            let bytes = &mut storage.0[1..1 + len];
+            assert!(args.encode_to(bytes).unwrap().is_empty());
+            let view = Args::decode(bytes).unwrap();
+            assert_eq!(view.entries(), entries.as_slice());
+            assert_eq!(view.samples(), samples.as_ref());
+        }
+    }
+}
+
+#[test]
+fn remainder_option_respects_implicit_option_lengths() {
+    #[variable_offset_layout(buffer_offset = 1, option = implicit)]
+    struct Args {
+        version: u8,
+        id: Option<u16>,
+        #[remainder]
+        samples: Option<[u16; 5]>,
+    }
+
+    assert_eq!(Args::DATA_LENS, [1, 3, 11, 13]);
+    let mut storage = Aligned([0; 14]);
+    for id in [None, Some(42)] {
+        for samples in [None, Some([1, 2, 3, 4, 5])] {
+            let args = Args {
+                version: 7,
+                id,
+                samples,
+            };
+            let len = args.encoded_len().unwrap();
+            let bytes = &mut storage.0[1..1 + len];
+            args.encode_to(bytes).unwrap();
+            let view = Args::decode(bytes).unwrap();
+            assert_eq!(view.id(), id);
+            assert_eq!(view.samples(), samples.as_ref());
+        }
+    }
+}
+
+#[test]
+fn remainder_option_validates_a_fixed_size_child_at_the_untagged_offset() {
+    #[fixed_offset_layout(buffer_offset = 2)]
+    struct Child {
+        enabled: Option<bool>,
+    }
+    #[variable_offset_layout(buffer_offset = 1)]
+    struct Args {
+        version: u8,
+        #[remainder]
+        child: Option<Child>,
+    }
+
+    assert_eq!(Args::DATA_LEN_RANGE, (1, 1 + Child::DATA_LEN));
+    let mut storage = Aligned([0; 4]);
+    let bytes = &mut storage.0[1..];
+    let args = Args {
+        version: 7,
+        child: Some(Child {
+            enabled: Some(true),
+        }),
+    };
+    assert!(args.encode_to(bytes).unwrap().is_empty());
+    assert_eq!(bytes, &[7, 1, 1]);
+    assert_eq!(
+        Args::decode(bytes).unwrap().child().unwrap().enabled(),
+        Some(true)
+    );
+    assert!(Args::decode(&bytes[..1]).unwrap().child().is_none());
+    bytes[1] = 2;
+    assert_eq!(
+        Args::decode(bytes).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+}
+
+#[test]
 fn variable_layout_supports_pubkey_fields() {
     assert_eq!(PubkeyArgs::DATA_LENS, RawPubkeyArgs::DATA_LENS);
     assert_eq!(PubkeyArgs::DATA_LENS, [41, 73]);

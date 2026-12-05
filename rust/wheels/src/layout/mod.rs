@@ -130,7 +130,8 @@
 //! | `#[capacity = N]` | Field-level; fixed-capacity `Vec<T>` only. | Not supported. | Reserves `N` slots, where `N` must be in `1..=65535`. The active length can range from zero to `N` without resizing storage. |
 //! | `#[extendable = N]` | Field-level; final `Vec<T>` only. | Not supported. | Stores the count and capacity in two `N`-byte headers (`1..=8`). Both headers are present for an empty vector. |
 //! | `#[flexible]` | Field-level; final `Option<T>` only. | Not supported. | Stores a single `00` tag for `None` or `01` followed by the payload for `Some`. |
-//! | `#[flexible = N]` | Not supported; fixed trailing Vecs use `#[extendable = N]`. | Field-level; every `Vec<T>` field. | Uses an `N`-byte length header (`1..=8`) and encodes only active elements. `N` is length-header width, not capacity, and later field offsets are decoded dynamically. |
+//! | `#[flexible = N]` | Not supported; fixed trailing Vecs use `#[extendable = N]`. | Field-level on counted `Vec<T>` fields. | Uses an `N`-byte length header (`1..=8`) and encodes only active elements. `N` is length-header width, not capacity, and later field offsets are decoded dynamically. |
+//! | `#[remainder]` | — | Final `Vec<T>` or `Option<T>`. | Uses the rest of the exact input slice. An empty tail means an empty vector or `None`. A present option occupies exactly the nonzero encoded width of `T`. |
 //! | `#[element_size = fixed]` | Not supported. | Field-level; user-defined `Vec<T>` element types only. | Declares that each nested layout element has constant encoded width, so generated getters can return [`FixedLayoutSlice`]. |
 //! | `#[element_size = variable]` | Not supported. | Field-level; user-defined `Vec<T>` element types only. | Declares that nested layout elements are prefix-decodable variable-size values, so generated getters return [`VariableLayoutSlice`]. |
 //!
@@ -407,6 +408,28 @@ pub trait LayoutPlacement {
     const BUFFER_OFFSET: Option<usize>;
 }
 
+/// A layout with one encoded width. A `#[remainder] Option<T>` child needs a
+/// positive `DATA_LEN` so its bytes distinguish `Some` from `None`.
+///
+/// ```compile_fail,E0080
+/// # extern crate alloc;
+/// use wheels::variable_offset_layout;
+/// #[variable_offset_layout(buffer_offset = any)]
+/// struct Empty { bytes: [u8; 0] }
+/// #[variable_offset_layout(buffer_offset = any)]
+/// struct Args { #[remainder] child: Option<Empty> }
+/// ```
+///
+/// A child whose encoded size varies cannot provide that fixed width.
+///
+/// ```compile_fail,E0277
+/// # extern crate alloc;
+/// use wheels::variable_offset_layout;
+/// #[variable_offset_layout(buffer_offset = any)]
+/// struct Child { value: Option<u8> }
+/// #[variable_offset_layout(buffer_offset = any)]
+/// struct Args { #[remainder] child: Option<Child> }
+/// ```
 pub trait FixedSizeLayout: Encodable + Decodable {
     const DATA_LEN: usize;
 }
@@ -512,6 +535,15 @@ pub trait Decodable {
 /// Prefix decoding for self-delimiting layouts.
 ///
 /// Implementors can decode one value from the front of a larger buffer.
+/// A trailing `#[remainder]` option needs the exact instruction boundary.
+///
+/// ```compile_fail,E0599
+/// # extern crate alloc;
+/// use wheels::{layout::PrefixDecodable, variable_offset_layout};
+/// #[variable_offset_layout(buffer_offset = any)]
+/// struct Args { version: u8, #[remainder] value: Option<u16> }
+/// let _ = Args::decode_prefix(&[7, 42, 0]);
+/// ```
 ///
 pub trait PrefixDecodable {
     type View<'a>;

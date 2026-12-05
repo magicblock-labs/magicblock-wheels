@@ -328,14 +328,14 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     `Encodable`, `PrefixDecodable`, and `LayoutBounds`, and generated views
 ///     return `VariableLayoutSlice<'_, T>`.
 ///   - `Option<T>` for a user-defined layout type is supported when `T`
-///     implements `FixedSizeLayout`. It uses tagged encoding and may be
-///     followed by other fields because their offsets are computed at decode
-///     time. It is not supported with `option = implicit`.
+///     implements `FixedSizeLayout`. It uses tagged encoding by default.
+///     A final `#[remainder]` option omits the tag. Child layouts are not
+///     supported with `option = implicit`.
 ///
 /// Field attributes:
 ///   - `#[flexible = N]`
 ///
-///     - Mandatory: yes, field-type: `Vec`
+///     - Required on counted vectors.
 ///
 ///     - Examples
 ///
@@ -354,14 +354,16 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///
 ///   - `#[remainder]`
 ///
-///     - Optional, field-type: final `Vec<T>` where `T` is a supported
-///       fixed-value element type.
-///     - Stores no length header. Every byte after the fixed prefix belongs to
-///       the vector.
-///     - The remaining byte count must be a whole number of elements and must
-///       satisfy the element type's alignment.
-///     - Because the field consumes the complete input, the layout implements
-///       exact `Decodable` but not `PrefixDecodable`.
+///     - Use on the final field when the caller supplies the exact instruction bytes.
+///       Read the layout with `decode()`. Its boundary comes from the end of the slice.
+///     - `Vec<T>` stores whole, properly aligned elements of a supported built-in
+///       fixed-size type. An empty remainder is an empty vector.
+///     - `Option<T>` stores zero bytes for `None` and exactly one payload for `Some`.
+///       Use a built-in fixed-size value or a `FixedSizeLayout` child with a nonzero
+///       encoded width. Any other number of remaining bytes is invalid.
+///     - For `version: u8` followed by `#[remainder] value: Option<u16>`, `[7]`
+///       encodes `None`, `[7, 0, 0]` encodes `Some(0)`, and `[7, 42, 0]` encodes
+///       `Some(42)`. Both `[7, 42]` and `[7, 42, 0, 0]` have an invalid length.
 ///
 ///   - `#[element_size = fixed | variable]`
 ///
