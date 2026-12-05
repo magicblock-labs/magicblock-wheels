@@ -89,6 +89,7 @@ pub(crate) fn expand_variable_offset_layout(
 
     let mut field_offsets = vec![];
     let mut seen_variable_sized_field = false;
+    let mut fixed_prefix_len = None;
     let mut variable_offset_count = 0usize;
 
     let mut implicit_option_index = 0usize;
@@ -178,12 +179,15 @@ pub(crate) fn expand_variable_offset_layout(
             field_offsets.push(FieldOffset::FixedOffset { offset });
         }
 
-        match field_layout.slot_minmax_len() {
+        let slot_minmax_len = field_layout.slot_minmax_len();
+        let requires_runtime_validation = seen_variable_sized_field || slot_minmax_len.is_err();
+        match slot_minmax_len {
             Ok((slot_len_expr, slot_len)) => {
                 offset += slot_len.expect("fixed fields have known lengths");
                 update_maxmin_datalen((slot_len_expr.clone(), slot_len), (slot_len_expr, slot_len));
             }
             Err(((slot_min_len_expr, slot_min_len), (slot_max_len_expr, slot_max_len))) => {
+                fixed_prefix_len.get_or_insert(offset);
                 seen_variable_sized_field = true;
                 update_maxmin_datalen(
                     (slot_min_len_expr, slot_min_len),
@@ -199,11 +203,13 @@ pub(crate) fn expand_variable_offset_layout(
                 quote!(field_offsets[#index] = offset;)
             }
         };
-        let validate_step = field_layout.gen_validate_step(struct_name, field_ident);
-        validate_steps.push(quote! {
-            #cache_offset
-            #validate_step
-        });
+        if requires_runtime_validation {
+            let validate_step = field_layout.gen_validate_step(struct_name, field_ident);
+            validate_steps.push(quote! {
+                #cache_offset
+                #validate_step
+            });
+        }
         encoded_len_steps.push(field_layout.gen_encoded_len_step(field_ident));
         encode_steps.push(field_layout.gen_field_encode_step(field_ident));
         view_methods.push(field_layout.gen_view_methods(
@@ -219,6 +225,23 @@ pub(crate) fn expand_variable_offset_layout(
     }
 
     let where_clause = impl_where_clause(&where_bounds);
+    let fixed_prefix_len = fixed_prefix_len.unwrap_or(offset);
+    let fixed_prefix_len_lit = usize_lit(fixed_prefix_len);
+    let fixed_prefix_validation = if fixed_prefix_len == 0 {
+        quote!()
+    } else {
+        quote! {
+            if bytes.len() < #fixed_prefix_len_lit {
+                ::pinocchio_log::log!(
+                    "Truncated fixed prefix for {}: need {} bytes, have {}",
+                    stringify!(#struct_name),
+                    #fixed_prefix_len_lit,
+                    bytes.len(),
+                );
+                return Err(::wheels::DataLayoutError::TruncatedPayload);
+            }
+        }
+    };
     let variable_offset_count = usize_lit(variable_offset_count);
 
     let implicit_len_helpers =
@@ -318,8 +341,9 @@ pub(crate) fn expand_variable_offset_layout(
                 #buffer_offset_validation
 
                 #prefix_len_validation
+                #fixed_prefix_validation
 
-                let mut offset = 0usize;
+                let mut offset = #fixed_prefix_len_lit;
                 let mut field_offsets = [0usize; #variable_offset_count];
                 #(#validate_steps)*
 
