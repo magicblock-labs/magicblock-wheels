@@ -24,6 +24,52 @@ struct RawPubkeyArgs {
     amount: u64,
 }
 
+#[variable_offset_layout(buffer_offset = any)]
+struct CommitFinalizeArgs {
+    commit_seq: u32,
+    lamports: u64,
+    owner: Address,
+    allow_undelegation: bool,
+    payload_kind: u8,
+    #[remainder]
+    payload: Vec<u8>,
+}
+
+#[test]
+fn variable_layout_uses_the_commit_payload_remainder_without_padding_or_header() {
+    assert_eq!(CommitFinalizeArgs::DATA_LEN_RANGE, (46, usize::MAX));
+
+    let encoded = CommitFinalizeArgs {
+        commit_seq: 7,
+        lamports: 11,
+        owner: Address::from([9; 32]),
+        allow_undelegation: true,
+        payload_kind: 1,
+        payload: vec![1, 2, 3],
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(
+        encoded,
+        [
+            7_u32.to_le_bytes().as_slice(),
+            11_u64.to_le_bytes().as_slice(),
+            &[9; 32],
+            &[1, 1],
+            &[1, 2, 3],
+        ]
+        .concat()
+    );
+
+    let view = CommitFinalizeArgs::decode(&encoded).unwrap();
+    assert_eq!(view.commit_seq(), 7);
+    assert_eq!(view.lamports(), 11);
+    assert_eq!(view.owner(), &Address::from([9; 32]));
+    assert!(view.allow_undelegation());
+    assert_eq!(view.payload_kind(), 1);
+    assert_eq!(view.payload(), &[1, 2, 3]);
+}
+
 #[test]
 fn variable_layout_supports_pubkey_fields() {
     assert_eq!(PubkeyArgs::DATA_LENS, RawPubkeyArgs::DATA_LENS);

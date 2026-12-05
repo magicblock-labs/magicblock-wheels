@@ -1374,7 +1374,7 @@ impl FixedFieldKind {
                         Ok(quote! {
                             #[inline(always)]
                             pub fn #field_ident(&self) -> core::option::Option<#ty> {
-                                (#tag != 0).then(|| #value_body)
+                                (#tag != 0).then(|| { #value_body })
                             }
                         })
                     }
@@ -1383,7 +1383,7 @@ impl FixedFieldKind {
                         Ok(quote! {
                             #[inline(always)]
                             pub fn #field_ident(&self) -> core::option::Option<&#ty> {
-                                (#tag != 0).then(|| #value_body)
+                                (#tag != 0).then(|| { #value_body })
                             }
                         })
                     }
@@ -2078,32 +2078,32 @@ fn getter_tokens(
     let ty = value.ty();
     match value.access_mode() {
         AccessMode::Copy => match value {
-            FixedValueKind::Bool { .. } => Ok(quote!({
+            FixedValueKind::Bool { .. } => Ok(quote! {
                 // SAFETY: this fixed field lies within the validated prefix.
                 unsafe { *self.__prefix_ptr().add(#offset) != 0 }
-            })),
-            FixedValueKind::Integer { .. } => Ok(quote!({
+            }),
+            FixedValueKind::Integer { .. } => Ok(quote! {
                 // SAFETY: this fixed field lies within the validated prefix.
                 unsafe {
                     core::ptr::read_unaligned(self.__prefix_ptr().add(#offset).cast::<#ty>())
                 }
-            })),
-            FixedValueKind::Array { .. } => Ok(quote!({
+            }),
+            FixedValueKind::Array { .. } => Ok(quote! {
                 // SAFETY: this fixed field lies within the validated prefix.
                 unsafe {
                     core::ptr::read_unaligned(self.__prefix_ptr().add(#offset).cast::<#ty>())
                 }
-            })),
+            }),
             FixedValueKind::Pubkey { .. } => Err(syn::Error::new_spanned(
                 ty,
                 format!("Pubkey fields are borrowed by {LAYOUT_NAME}"),
             )),
         },
-        AccessMode::Ref => Ok(quote!({
+        AccessMode::Ref => Ok(quote! {
             // SAFETY: decoding validated both this fixed field's bounds and its
             // placement. The field type is `Pod`, so every encoded bit pattern is valid.
             unsafe { &*self.__prefix_ptr().add(#offset).cast::<#ty>() }
-        })),
+        }),
     }
 }
 
