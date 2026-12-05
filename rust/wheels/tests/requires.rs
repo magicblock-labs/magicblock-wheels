@@ -19,6 +19,21 @@ impl From<TestError> for ProgramError {
     }
 }
 
+#[test]
+fn require_some_and_ok_return_the_callers_error_type() {
+    fn value(input: Option<Result<u8, TestError>>) -> Result<u8, TestError> {
+        let result = wheels::require_some!(input, TestError::InfallibleError);
+        Ok(wheels::require_ok!(result, TestError::InfallibleError))
+    }
+
+    assert_eq!(value(None), Err(TestError::InfallibleError));
+    assert_eq!(
+        value(Some(Err(TestError::TooManyAccountKeys))),
+        Err(TestError::TooManyAccountKeys)
+    );
+    assert_eq!(value(Some(Ok(7))), Ok(7));
+}
+
 fn require_exact(accounts: &[u8]) -> Result<&[u8; 2], ProgramError> {
     Ok(wheels::require_n_accounts!(accounts, 2))
 }
