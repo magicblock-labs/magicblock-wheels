@@ -6,8 +6,8 @@ use crate::common::{
 use proc_macro2::Span;
 use quote::{format_ident, quote};
 use syn::{
-    parse::Parser, punctuated::Punctuated, spanned::Spanned, Expr, ExprLit, Fields, Ident,
-    ItemStruct, Lit, LitInt, Meta, Token, Type,
+    ext::IdentExt, parse::Parser, punctuated::Punctuated, spanned::Spanned, Expr, ExprLit, Fields,
+    Ident, ItemStruct, Lit, LitInt, Meta, Token, Type,
 };
 
 const FIELD_ATTRIBUTES: &[&str] = &["capacity", "extendable", "flexible"];
@@ -72,7 +72,7 @@ pub(crate) fn expand_fixed_offset_layout(
     let mut where_bounds = Vec::<proc_macro2::TokenStream>::new();
     let mut view_methods = Vec::new();
     let mut view_mut_methods = Vec::new();
-    let mut field_offset_consts = Vec::new();
+    let mut field_consts = Vec::new();
 
     let mut schema_checks = Vec::new();
     let mut validate_steps = Vec::new();
@@ -142,12 +142,30 @@ pub(crate) fn expand_fixed_offset_layout(
                 quote!(#offset)
             })
             .unwrap_or_else(|| offset_expr.clone());
-        let field_offset_const = offset_const_ident(field_ident);
+        let field_name = field_ident.unraw().to_string().to_ascii_uppercase();
+        let field_offset_const = format_ident!("OFFSET_{field_name}");
         let field_offset_doc = format!("Byte offset of field `{field_ident}`");
-        field_offset_consts.push(quote! {
+        field_consts.push(quote! {
             #[doc = #field_offset_doc]
             pub const #field_offset_const: usize = #field_offset;
         });
+        if let FixedFieldKind::Vec { capacity, .. } = &layout {
+            let len_width_const = format_ident!("{field_name}_LEN_WIDTH");
+            let len_width = capacity.len_width_lit();
+            let doc = format!("Byte width of the length header for `{field_ident}`.");
+            field_consts.push(quote! {
+                #[doc = #doc]
+                pub const #len_width_const: usize = #len_width;
+            });
+            if let Capacity::Extendable { .. } = capacity {
+                let capacity_width_const = format_ident!("{field_name}_CAPACITY_WIDTH");
+                let doc = format!("Byte width of the capacity header for `{field_ident}`.");
+                field_consts.push(quote! {
+                    #[doc = #doc]
+                    pub const #capacity_width_const: usize = #len_width;
+                });
+            }
+        }
         validate_steps.push(layout.gen_validate_step(field_offset.clone(), field_ident));
         view_methods.push(layout.gen_view_methods(field_offset.clone(), field_ident)?);
         view_mut_methods.push(layout.gen_view_mut_methods(
@@ -520,7 +538,7 @@ pub(crate) fn expand_fixed_offset_layout(
         impl #struct_name {
             #datalen_vars
 
-            #(#field_offset_consts)*
+            #(#field_consts)*
 
             #[doc = "Byte offsets marking the start of each field"]
             pub const OFFSETS: [usize; #field_count_expr] = #offsets_expr;
@@ -2026,12 +2044,6 @@ fn accessor_ident(field_ident: &Ident) -> Ident {
     } else {
         format_ident!("{}", trimmed)
     }
-}
-
-fn offset_const_ident(field_ident: &Ident) -> Ident {
-    let field_name = field_ident.to_string();
-    let field_name = field_name.strip_prefix("r#").unwrap_or(&field_name);
-    format_ident!("OFFSET_{}", field_name.to_ascii_uppercase())
 }
 
 fn can_mut_borrow_value(

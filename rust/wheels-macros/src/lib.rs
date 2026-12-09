@@ -163,6 +163,11 @@ mod variable_offset_layout;
 ///     For example, `FixedTransferArgs::OFFSET_VALIDATOR` equals `FixedTransferArgs::OFFSETS[1]`.
 ///     If your struct already defines a constant for that offset under the same name,
 ///     remove the hand-written definition and use the generated one.
+///   - `pub const <FIELD_NAME>_LEN_WIDTH: usize` gives the length header size in bytes for
+///     a `Vec<T>`. With `#[capacity = N]` it is 1 byte for `N <= 255` and 2 bytes otherwise.
+///     With `#[extendable = N]` it is `N` bytes.
+///   - `pub const <FIELD_NAME>_CAPACITY_WIDTH: usize` gives the capacity header size in bytes
+///     for a `#[extendable = N]` vector. It is also `N`. Fixed-capacity vectors store only a length header.
 ///
 /// Trait APIs:
 ///   - all layouts implement `Encodable`
