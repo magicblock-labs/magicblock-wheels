@@ -191,6 +191,54 @@ fn remainder_option_validates_a_fixed_size_child_at_the_untagged_offset() {
 }
 
 #[test]
+fn remainder_vec_preserves_the_required_offset_of_each_fixed_width_child() {
+    #[fixed_offset_layout(buffer_offset = 2)]
+    struct Entry {
+        value: Option<u8>,
+        payload: [u8; 6],
+    }
+
+    #[variable_offset_layout(buffer_offset = 1)]
+    struct Batch {
+        version: u8,
+        #[remainder]
+        entries: Vec<Entry>,
+    }
+
+    assert_eq!(Entry::DATA_LEN, 8);
+    assert_eq!(Entry::FIXED_DATA_LEN, Some(8));
+    assert_eq!(Batch::DATA_LEN_RANGE, (1, usize::MAX));
+    let batch = Batch {
+        version: 7,
+        entries: vec![
+            Entry {
+                value: None,
+                payload: [0; 6],
+            },
+            Entry {
+                value: Some(42),
+                payload: [9; 6],
+            },
+        ],
+    };
+    let mut buf = Aligned([0; 18]);
+    let bytes = &mut buf.0[1..];
+    assert!(batch.encode_to(bytes).unwrap().is_empty());
+    assert_eq!(bytes[0], 7);
+    let entries = Batch::decode(bytes).unwrap().entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.get(1).unwrap().value(), Some(42));
+    assert!(entries.get(2).is_none());
+    assert!(Batch::decode(&bytes[..16]).is_err());
+
+    bytes[9] = 2;
+    assert_eq!(
+        Batch::decode(bytes).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+}
+
+#[test]
 fn variable_layout_supports_pubkey_fields() {
     assert_eq!(PubkeyArgs::DATA_LENS, RawPubkeyArgs::DATA_LENS);
     assert_eq!(PubkeyArgs::DATA_LENS, [41, 73]);
@@ -640,6 +688,56 @@ struct PrefixEntry {
     id: u16,
     #[flexible = 1]
     payload: Vec<u8>,
+}
+
+#[test]
+fn remainder_vec_reads_self_delimiting_entries_after_an_option() {
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Log {
+        version: Option<u8>,
+        #[remainder]
+        entries: Vec<PrefixEntry>,
+    }
+
+    assert_eq!(PrefixEntry::FIXED_DATA_LEN, None);
+    assert_eq!(Log::DATA_LEN_RANGE, (1, usize::MAX));
+    let empty = Log {
+        version: None,
+        entries: vec![],
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(empty, [0]);
+    assert!(Log::decode(&empty).unwrap().entries().is_empty());
+
+    let log = Log {
+        version: Some(7),
+        entries: vec![
+            PrefixEntry {
+                id: 1,
+                payload: vec![],
+            },
+            PrefixEntry {
+                id: 2,
+                payload: vec![9, 8],
+            },
+        ],
+    };
+    let mut buf = [0xff; 11];
+    assert_eq!(log.encode_to(&mut buf).unwrap(), &[0xff]);
+    let bytes = &buf[..10];
+    assert_eq!(bytes, [1, 7, 1, 0, 0, 2, 0, 2, 9, 8]);
+    let view = Log::decode(bytes).unwrap();
+    let entries = view.entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.as_bytes(), &bytes[2..]);
+    assert_eq!(entries.get(1).unwrap().payload(), &[9, 8]);
+    assert!(entries.get(2).is_none());
+    assert_eq!(entries.iter().map(|e| e.id()).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(
+        Log::decode(&bytes[..9]).unwrap_err(),
+        DataLayoutError::TruncatedVectorPayload
+    );
 }
 
 #[variable_offset_layout(buffer_offset = any)]

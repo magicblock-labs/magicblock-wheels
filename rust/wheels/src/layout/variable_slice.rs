@@ -1,27 +1,12 @@
-use super::PrefixDecodable;
+use super::{LayoutBounds, PrefixDecodable};
 use crate::DataLayoutError;
 
+/// Borrowed view of consecutive self-delimiting child layouts.
 ///
-/// Borrowed view over a `Vec<T>` field whose elements are variable-size
-/// layouts.
-///
-/// Users do not write this type in their layout structs. They continue to write
-/// `Vec<T>`, and generated view getters return `VariableLayoutSlice<'a, T>` for
-/// user-defined layout element types marked with `#[element_size = variable]`.
-///
-/// Unlike `FixedLayoutSlice`, this type does not require elements to have a
-/// fixed encoded width. It validates and walks elements sequentially, using the
-/// encoded Vec length header supplied by the parent layout.
-///
-/// # Tradeoffs
-///
-/// - `iter` is sequential and allocation-free.
-/// - `len` is cheap because the parent layout passes in the encoded Vec length.
-/// - `get(index)` is O(n), because variable-width elements do not have a
-///   constant stride.
-/// - Exact-only layouts are not supported; elements must implement
-///   `PrefixDecodable` so their boundaries are self-delimiting.
-///
+/// Generated getters return this view for counted vectors marked
+/// `#[element_size = variable]` and for `#[remainder]` vectors of child layouts.
+/// The parent reads or computes the element count during decoding, so `len()`
+/// is constant time. Iteration borrows the original bytes without allocating.
 #[derive(Clone, Copy, Debug)]
 pub struct VariableLayoutSlice<'a, T>
 where
@@ -29,6 +14,8 @@ where
 {
     bytes: &'a [u8],
     len: usize,
+    // Zero selects sequential access for records without a known fixed width.
+    stride: usize,
     _marker: core::marker::PhantomData<T>,
 }
 
@@ -36,27 +23,55 @@ impl<'a, T> VariableLayoutSlice<'a, T>
 where
     T: PrefixDecodable,
 {
+    fn from_parts(bytes: &'a [u8], len: usize, stride: usize) -> Self {
+        Self {
+            bytes,
+            len,
+            stride,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
     pub fn new(bytes: &'a [u8], len: usize) -> Result<Self, DataLayoutError> {
         let mut remaining = bytes;
 
         for _ in 0..len {
-            let before_len = remaining.len();
-            let (_, next) = T::decode_prefix(remaining)?;
-            if next.len() >= before_len {
-                return Err(DataLayoutError::InvalidDataLength);
-            }
-            remaining = next;
+            remaining = Self::after_first(remaining)?;
         }
 
         if !remaining.is_empty() {
             return Err(DataLayoutError::InvalidDataLength);
         }
 
-        Ok(Self {
-            bytes,
-            len,
-            _marker: core::marker::PhantomData,
-        })
+        Ok(Self::from_parts(bytes, len, 0))
+    }
+
+    fn after_first(bytes: &[u8]) -> Result<&[u8], DataLayoutError> {
+        let (_, rest) = T::decode_prefix(bytes)?;
+        if rest.len() >= bytes.len() {
+            return Err(DataLayoutError::InvalidDataLength);
+        }
+        Ok(rest)
+    }
+
+    /// Validates and counts the records in a headerless tail.
+    #[doc(hidden)]
+    pub fn count_remainder(mut bytes: &[u8]) -> Result<usize, DataLayoutError>
+    where
+        T: LayoutBounds,
+    {
+        let mut count = 0;
+        while !bytes.is_empty() {
+            let rest = Self::after_first(bytes)?;
+            if let Some(width) = T::FIXED_DATA_LEN {
+                if bytes.len() - rest.len() != width {
+                    return Err(DataLayoutError::InvalidDataLength);
+                }
+            }
+            count += 1;
+            bytes = rest;
+        }
+        Ok(count)
     }
 
     /// Creates a view without validating its element boundaries or contents.
@@ -67,11 +82,21 @@ where
     #[doc(hidden)]
     #[inline(always)]
     pub unsafe fn new_unchecked(bytes: &'a [u8], len: usize) -> Self {
-        Self {
-            bytes,
-            len,
-            _marker: core::marker::PhantomData,
-        }
+        Self::from_parts(bytes, len, 0)
+    }
+
+    /// Creates a view from the result of [`Self::count_remainder`].
+    ///
+    /// # Safety
+    ///
+    /// `len` must be the validated count for these exact bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn from_remainder_unchecked(bytes: &'a [u8], len: usize) -> Self
+    where
+        T: LayoutBounds,
+    {
+        Self::from_parts(bytes, len, T::FIXED_DATA_LEN.unwrap_or(0))
     }
 
     pub fn as_bytes(&self) -> &'a [u8] {
@@ -89,14 +114,20 @@ where
     ///
     /// Returns the item at `index`.
     ///
-    /// This is O(n), because prefix-decodable elements do not have a fixed
-    /// encoded stride.
+    /// A remainder vector with a known fixed width jumps directly to the record.
+    /// Otherwise this walks `index` preceding records.
     ///
     pub fn get(&self, index: usize) -> Option<T::View<'a>> {
         if index >= self.len {
             return None;
         }
 
+        if self.stride != 0 {
+            let start = index * self.stride;
+            let (view, _) = T::decode_prefix(&self.bytes[start..])
+                .expect("validated fixed-width layout element");
+            return Some(view);
+        }
         self.iter().nth(index)
     }
 
