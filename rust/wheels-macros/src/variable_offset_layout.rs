@@ -566,7 +566,9 @@ enum FieldLayout {
         optional: OptionalKind,
     },
 
-    /// An option containing a fixed-size child layout. A final `#[remainder]` option omits the tag.
+    /// An option containing a fixed-size child layout. In the tagged form,
+    /// `Some` stores the child immediately after the tag. A final `#[remainder]`
+    /// option omits the tag.
     ///
     /// - `config: Option<AccountConfig>`
     FixedLayoutOption { ty: Type, tagged: bool },
