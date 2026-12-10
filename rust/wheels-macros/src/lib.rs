@@ -326,14 +326,16 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     `Pubkey` is encoded as 32 raw bytes and views return borrowed keys.
 ///   - `Vec<Pubkey>`/`Vec<Address>` is supported and views return borrowed key
 ///     slices.
-///   - `Vec<T>` for user-defined layout element types requires
+///   - A counted `Vec<T>` of user-defined layout elements requires
 ///     `#[element_size = fixed]` or `#[element_size = variable]`.
 ///     With `fixed`, `T` must implement `FixedSizeLayout` and generated views
 ///     return `FixedLayoutSlice<'_, T>`. With `variable`, `T` must implement
 ///     `Encodable`, `PrefixDecodable`, and `LayoutBounds`, and generated views
 ///     return `VariableLayoutSlice<'_, T>`.
 ///   - `Option<T>` for a user-defined layout type is supported when `T`
-///     implements `FixedSizeLayout`. It uses tagged encoding by default.
+///     implements `FixedSizeLayout`. By default, a tag tells the decoder whether
+///     the child follows. Other fields may follow the option because the decoder
+///     computes their offsets after reading the tag and any child payload.
 ///     A final `#[remainder]` option omits the tag. Child layouts are not
 ///     supported with `option = implicit`.
 ///
@@ -361,8 +363,16 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///
 ///     - Use on the final field when the caller supplies the exact instruction bytes.
 ///       Read the layout with `decode()`. Its boundary comes from the end of the slice.
-///     - `Vec<T>` stores whole, properly aligned elements of a supported built-in
-///       fixed-size type. An empty remainder is an empty vector.
+///     - `Vec<T>` stores consecutive elements. An empty remainder is an empty vector.
+///       For a built-in fixed-size type, the payload must contain whole, properly
+///       aligned elements so the getter can return a borrowed slice. For example,
+///       three remaining bytes cannot encode a `Vec<u16>`.
+///     - For a user-defined `T`, write `#[remainder] entries: Vec<T>`. Each child
+///       must be self-delimiting (`PrefixDecodable`) and occupy at least one byte.
+///       The decoder counts the children in one pass. The getter returns
+///       `VariableLayoutSlice<'_, T>`. A known fixed width allows direct indexing.
+///       Variable-width children must accept `buffer_offset = any`. A child with a
+///       numeric offset requires a compatible first position and a stride divisible by eight.
 ///     - `Option<T>` stores zero bytes for `None` and exactly one payload for `Some`.
 ///       Use a built-in fixed-size value or a `FixedSizeLayout` child with a nonzero
 ///       encoded width. Any other number of remaining bytes is invalid.
@@ -372,8 +382,7 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///
 ///   - `#[element_size = fixed | variable]`
 ///
-///     - Mandatory: yes, field-type: `Vec<T>` where `T` is a user-defined
-///       layout element type.
+///     - Required for counted vectors of user-defined layout elements.
 ///     - Not allowed for supported scalar/POD/key Vec element types like
 ///       `Vec<u8>` or `Vec<Pubkey>`.
 ///     - `fixed` means each element has a constant encoded width and the

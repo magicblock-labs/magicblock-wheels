@@ -112,7 +112,12 @@ pub(crate) fn expand_variable_offset_layout(
             )
         })
         .collect::<syn::Result<Vec<_>>>()?;
-    let has_remainder_vec = matches!(field_layouts.last(), Some(FieldLayout::RemainderVec { .. }));
+    let remainder_child = match field_layouts.last() {
+        Some(FieldLayout::RemainderLayoutVec { ty }) => Some(ty),
+        _ => None,
+    };
+    let has_remainder_vec = remainder_child.is_some()
+        || matches!(field_layouts.last(), Some(FieldLayout::RemainderVec { .. }));
     let has_remainder_option = matches!(
         field_layouts.last(),
         Some(
@@ -145,9 +150,18 @@ pub(crate) fn expand_variable_offset_layout(
                 const _: () = assert!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN > 0, #message);
             });
         }
+        if let FieldLayout::RemainderLayoutVec { ty } = field_layout {
+            let doc = format!("Field `{field_ident}`");
+            let message = format!("remainder vector `{field_ident}` requires elements with a positive minimum encoded length");
+            schema_checks.push(quote! {
+                #[doc = #doc]
+                const _: () = assert!(<#ty as ::wheels::layout::LayoutBounds>::MIN_DATA_LEN > 0, #message);
+            });
+        }
         if args.buffer_offset == BufferOffset::Any {
             match field_layout {
                 FieldLayout::FixedLayoutOption { ty, .. }
+                | FieldLayout::RemainderLayoutVec { ty }
                 | FieldLayout::Vec {
                     elem:
                         VecElementKind::FixedSizeLayout { ty }
@@ -156,12 +170,27 @@ pub(crate) fn expand_variable_offset_layout(
                 } => schema_checks.push(any_child_placement_assertion(ty, field_ident)),
                 _ => {}
             }
-        } else if let (BufferOffset::Fixed(base), FieldLayout::FixedLayoutOption { ty, tagged }) =
-            (args.buffer_offset, field_layout)
+        } else if let (
+            BufferOffset::Fixed(base),
+            FieldLayout::FixedLayoutOption { ty, .. } | FieldLayout::RemainderLayoutVec { ty },
+        ) = (args.buffer_offset, field_layout)
         {
             // Count the headers before the child with all earlier payloads empty.
             // Adding an optional value or a vector entry must preserve that offset.
-            let mut header_bytes = usize::from(*tagged);
+            let mut header_bytes = usize::from(matches!(
+                field_layout,
+                FieldLayout::FixedLayoutOption { tagged: true, .. }
+            ));
+            let message =
+                format!("field `{field_ident}` places its child at an incompatible buffer offset");
+            let stride_check =
+                matches!(field_layout, FieldLayout::RemainderLayoutVec { .. }).then(|| {
+                    quote! {
+                        // Every entry must start at the same required offset as the first.
+                        assert!(matches!(<#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN,
+                            Some(width) if width.is_multiple_of(8)), #message);
+                    }
+                });
             let mut preceding_payloads = Vec::new();
             let mut other_fields = Vec::new();
             for field in &field_layouts[..index] {
@@ -185,13 +214,12 @@ pub(crate) fn expand_variable_offset_layout(
                 .iter()
                 .map(|start| (base + start + header_bytes) % 8);
             let doc = format!("Field `{field_ident}`");
-            let message =
-                format!("field `{field_ident}` places its child at an incompatible buffer offset");
             schema_checks.push(quote! {
                 #[doc = #doc]
                 const _: () = {
                     use ::core::option::Option::Some;
                     if let Some(required) = <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET {
+                        #stride_check
                         assert!(#(required == #child_offsets)&&*, #message);
                         #(assert!(
                             <#preceding_payloads as ::wheels::layout::FixedSizeLayout>::DATA_LEN.is_multiple_of(8),
@@ -311,6 +339,7 @@ pub(crate) fn expand_variable_offset_layout(
     } else {
         quote!()
     };
+    let remainder_count_field = remainder_child.map(|_| quote!(remainder_count: usize,));
     let decodable_impl = if args.option_encoding == StructOptionEncoding::Implicit {
         quote! {
             impl ::wheels::layout::Decodable for #struct_name {
@@ -329,6 +358,9 @@ pub(crate) fn expand_variable_offset_layout(
             }
         }
     } else if has_remainder_vec || has_remainder_option {
+        let remainder_count = remainder_child.map(|ty| quote! {
+            remainder_count: ::wheels::layout::VariableLayoutSlice::<#ty>::count_remainder(&bytes[_prefix_len..])?,
+        });
         quote! {
             impl ::wheels::layout::Decodable for #struct_name {
                 type View<'a> = #view_name<'a>;
@@ -337,8 +369,8 @@ pub(crate) fn expand_variable_offset_layout(
                 fn decode<'a>(
                     bytes: &'a [u8]
                 ) -> core::result::Result<Self::View<'a>, ::wheels::DataLayoutError> {
-                    let (_, field_offsets) = Self::__validate_prefix(bytes)?;
-                    Ok(#view_name { bytes, field_offsets })
+                    let (_prefix_len, field_offsets) = Self::__validate_prefix(bytes)?;
+                    Ok(#view_name { bytes, field_offsets, #remainder_count })
                 }
             }
         }
@@ -476,6 +508,7 @@ pub(crate) fn expand_variable_offset_layout(
         pub struct #view_name<'a> {
             bytes: &'a [u8],
             field_offsets: [usize; #variable_offset_count],
+            #remainder_count_field
         }
 
         impl<'a> #view_name<'a> #where_clause {
@@ -533,7 +566,9 @@ enum FieldLayout {
         optional: OptionalKind,
     },
 
-    /// An option containing a fixed-size child layout. A final `#[remainder]` option omits the tag.
+    /// An option containing a fixed-size child layout. In the tagged form,
+    /// `Some` stores the child immediately after the tag. A final `#[remainder]`
+    /// option omits the tag.
     ///
     /// - `config: Option<AccountConfig>`
     FixedLayoutOption { ty: Type, tagged: bool },
@@ -550,6 +585,9 @@ enum FieldLayout {
     ///
     /// - `#[remainder] payload: Vec<u8>` stores no length header.
     RemainderVec { elem: FixedValueKind },
+
+    /// A final headerless vector of self-delimiting child records.
+    RemainderLayoutVec { ty: Type },
 }
 
 /// How a variable-offset layout reads the elements of a vector.
@@ -668,7 +706,7 @@ impl FieldLayout {
                     ),
                 ))
             }
-            Self::RemainderVec { .. } => {
+            Self::RemainderVec { .. } | Self::RemainderLayoutVec { .. } => {
                 Err(((quote!(0usize), Some(0)), (quote!(usize::MAX), None)))
             }
         }
@@ -741,6 +779,12 @@ impl FieldLayout {
                     }
                 }
             }
+            Self::RemainderLayoutVec { .. } => quote! {
+                for value in &self.#field_ident {
+                    len = len.checked_add(::wheels::layout::Encodable::encoded_len(value)?)
+                        .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)?;
+                }
+            },
             Self::RemainderVec { elem } => {
                 let elem_size = elem.size_expr();
                 quote! {
@@ -1004,6 +1048,8 @@ impl FieldLayout {
                     }
                 }
             }
+            // Exact decoding validates the tail and saves its element count in the view.
+            Self::RemainderLayoutVec { .. } => quote!(),
             Self::RemainderVec { elem } => {
                 let elem_size = usize_lit(elem.size());
                 let alignment_check = if elem.align() > 1 {
@@ -1208,6 +1254,19 @@ impl FieldLayout {
                     }
                 }
             }
+            Self::RemainderLayoutVec { .. } => quote! {
+                let mut tail = &mut bytes[offset..];
+                for value in &self.#field_ident {
+                    let before = tail.len();
+                    tail = ::wheels::layout::Encodable::encode_to(value, tail)?;
+                    if tail.len() >= before {
+                        return Err(::wheels::DataLayoutError::InvalidDataLength);
+                    }
+                }
+                if !tail.is_empty() {
+                    return Err(::wheels::DataLayoutError::InvalidDataLength);
+                }
+            },
             Self::RemainderVec { elem } => {
                 let elem_size = elem.size_expr();
                 quote! {
@@ -1250,6 +1309,9 @@ impl FieldLayout {
                     _ => None,
                 }
             }
+            Self::RemainderLayoutVec { ty } => Some(quote!(
+                #ty: ::wheels::layout::Encodable + ::wheels::layout::PrefixDecodable + ::wheels::layout::LayoutBounds
+            )),
             Self::RemainderVec { elem } => {
                 if elem.needs_pod_bound() {
                     let ty = elem.ty();
@@ -1693,6 +1755,20 @@ impl FieldLayout {
                     }),
                 }
             }
+            Self::RemainderLayoutVec { ty } => {
+                let start = field_offset.view_expr();
+                Ok(quote! {
+                    #[inline(always)]
+                    pub fn #field_ident(&self) -> ::wheels::layout::VariableLayoutSlice<'a, #ty> {
+                        // SAFETY: exact decoding validated the tail and counted its records.
+                        unsafe {
+                            ::wheels::layout::VariableLayoutSlice::from_remainder_unchecked(
+                                &self.bytes[#start..], self.remainder_count,
+                            )
+                        }
+                    }
+                })
+            }
             Self::RemainderVec { elem } => {
                 let elem_ty = elem.ty();
                 let elem_size = elem.size_expr();
@@ -1777,20 +1853,30 @@ fn parse_field_layout(
                 "Vec<bool> is not supported by variable_offset_layout",
             ));
         }
+        if vec_inner(elem_ty, LAYOUT_NAME)?.is_some() {
+            return Err(syn::Error::new_spanned(
+                elem_ty,
+                "Vec<Vec<T>> is not supported by variable_offset_layout",
+            ));
+        }
+        if is_string(elem_ty) {
+            return Err(syn::Error::new_spanned(
+                elem_ty,
+                "String is not supported by variable_offset_layout",
+            ));
+        }
+        let value = parse_value_kind(elem_ty, UNSUPPORTED_FIELD_MESSAGE);
         if attribute.remainder {
-            let elem = parse_value_kind(elem_ty, UNSUPPORTED_FIELD_MESSAGE).map_err(|_| {
-                syn::Error::new_spanned(
-                    elem_ty,
-                    "#[remainder] currently supports only built-in fixed-value Vec elements",
-                )
-            })?;
-            if elem.size() == 0 {
-                return Err(syn::Error::new_spanned(
+            return match value {
+                Ok(elem) if elem.size() == 0 => Err(syn::Error::new_spanned(
                     elem_ty,
                     "#[remainder] does not support zero-sized Vec elements",
-                ));
-            }
-            return Ok(FieldLayout::RemainderVec { elem });
+                )),
+                Ok(elem) => Ok(FieldLayout::RemainderVec { elem }),
+                Err(_) => Ok(FieldLayout::RemainderLayoutVec {
+                    ty: elem_ty.clone(),
+                }),
+            };
         }
         let len_width = attribute.flexible.ok_or_else(|| {
             syn::Error::new_spanned(
@@ -1799,41 +1885,29 @@ fn parse_field_layout(
             )
         })?;
         let flexible = Flexible { len_width };
-        let elem = if vec_inner(elem_ty, LAYOUT_NAME)?.is_some() {
-            return Err(syn::Error::new_spanned(
-                elem_ty,
-                "Vec<Vec<T>> is not supported by variable_offset_layout",
-            ));
-        } else if is_string(elem_ty) {
-            return Err(syn::Error::new_spanned(
-                elem_ty,
-                "String is not supported by variable_offset_layout",
-            ));
-        } else {
-            match parse_value_kind(elem_ty, UNSUPPORTED_FIELD_MESSAGE) {
-                Ok(value) => {
-                    if attribute.element_size.is_some() {
-                        return Err(syn::Error::new_spanned(
-                            field,
-                            "`#[element_size = ...]` is only supported for user-defined layout element types",
-                        ));
-                    }
-                    VecElementKind::FixedValue(value)
-                }
-                Err(_) => match attribute.element_size.ok_or_else(|| {
-                    syn::Error::new_spanned(
+        let elem = match value {
+            Ok(value) => {
+                if attribute.element_size.is_some() {
+                    return Err(syn::Error::new_spanned(
                         field,
-                        "Vec fields with user-defined layout element types require `#[element_size = fixed]` or `#[element_size = variable]`",
-                    )
-                })? {
-                    ElementSize::Fixed => VecElementKind::FixedSizeLayout {
-                        ty: elem_ty.clone(),
-                    },
-                    ElementSize::Variable => VecElementKind::VariableSizeLayout {
-                        ty: elem_ty.clone(),
-                    },
-                },
+                        "`#[element_size = ...]` is only supported for user-defined layout element types",
+                    ));
+                }
+                VecElementKind::FixedValue(value)
             }
+            Err(_) => match attribute.element_size.ok_or_else(|| {
+                syn::Error::new_spanned(
+                    field,
+                    "Vec fields with user-defined layout element types require `#[element_size = fixed]` or `#[element_size = variable]`",
+                )
+            })? {
+                ElementSize::Fixed => VecElementKind::FixedSizeLayout {
+                    ty: elem_ty.clone(),
+                },
+                ElementSize::Variable => VecElementKind::VariableSizeLayout {
+                    ty: elem_ty.clone(),
+                },
+            },
         };
         return Ok(FieldLayout::Vec { elem, flexible });
     }
@@ -2039,7 +2113,9 @@ fn validate_struct_options(
         .find_map(|(field, layout)| {
             matches!(
                 layout,
-                FieldLayout::Vec { .. } | FieldLayout::RemainderVec { .. }
+                FieldLayout::Vec { .. }
+                    | FieldLayout::RemainderVec { .. }
+                    | FieldLayout::RemainderLayoutVec { .. }
             )
             .then_some(field)
         })
@@ -2203,7 +2279,9 @@ fn exact_data_lens(layouts: &[FieldLayout]) -> Option<Vec<usize>> {
                 }
             },
             FieldLayout::FixedLayoutOption { .. } => return None,
-            FieldLayout::Vec { .. } | FieldLayout::RemainderVec { .. } => return None,
+            FieldLayout::Vec { .. }
+            | FieldLayout::RemainderVec { .. }
+            | FieldLayout::RemainderLayoutVec { .. } => return None,
         };
 
         let mut next = BTreeSet::new();
@@ -2536,7 +2614,7 @@ fn borrowed_requirement(layout: &FieldLayout) -> Option<BorrowedRequirement> {
                 optional_kind: *optional,
             }),
         },
-        FieldLayout::FixedLayoutOption { .. } => None,
+        FieldLayout::FixedLayoutOption { .. } | FieldLayout::RemainderLayoutVec { .. } => None,
         FieldLayout::Vec { elem, flexible } => elem
             .borrowed_slice_alignment()
             .filter(|align| *align > 1)
@@ -2603,7 +2681,9 @@ fn possible_len_residues(layout: &FieldLayout, modulus: usize) -> BTreeSet<usize
                 BTreeSet::from([0, value.size() % modulus])
             }
         },
-        FieldLayout::FixedLayoutOption { .. } => (0..modulus).collect(),
+        FieldLayout::FixedLayoutOption { .. } | FieldLayout::RemainderLayoutVec { .. } => {
+            (0..modulus).collect()
+        }
         FieldLayout::Vec { elem, flexible } => {
             let Some(elem_size) = elem.known_size() else {
                 return (0..modulus).collect();
