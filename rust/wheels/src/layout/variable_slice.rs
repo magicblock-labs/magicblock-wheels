@@ -1,12 +1,33 @@
 use super::{LayoutBounds, PrefixDecodable};
 use crate::DataLayoutError;
 
-/// Borrowed view of consecutive self-delimiting child layouts.
+/// Borrowed view over a `Vec<T>` field whose elements are self-delimiting layouts.
 ///
-/// Generated getters return this view for counted vectors marked
-/// `#[element_size = variable]` and for `#[remainder]` vectors of child layouts.
-/// The parent reads or computes the element count during decoding, so `len()`
-/// is constant time. Iteration borrows the original bytes without allocating.
+/// Declare the field as `Vec<T>` in your struct. The generated getter returns
+/// `VariableLayoutSlice<'a, T>` in two cases.
+///
+/// - A counted vector uses `#[flexible = N]` and `#[element_size = variable]`.
+/// - A final `#[remainder]` vector stores consecutive child records up to the
+///   end of the input slice. Its children may have fixed or variable widths.
+///
+/// [`FixedLayoutSlice`](super::FixedLayoutSlice) locates each element using
+/// its fixed encoded width. This view can also walk variable-width elements.
+/// Each call to [`T::decode_prefix()`](PrefixDecodable::decode_prefix) reads
+/// one child and returns the bytes after it.
+///
+/// # Tradeoffs
+///
+/// - [`iter()`](Self::iter) walks the elements in order without allocating.
+/// - [`len()`](Self::len) is O(1). For a counted vector, the parent reads the
+///   count from the length header. For a remainder vector, the parent counts
+///   the children as it validates them and saves the count in the decoded view.
+/// - [`get(index)`](Self::get) jumps directly to an entry in a remainder vector
+///   with a known fixed element width. Otherwise it walks the preceding entries
+///   to locate the requested one. Use `iter()` when reading every entry in order.
+/// - Elements must implement [`PrefixDecodable`]. A child with its own
+///   `#[remainder]` or implicit options needs an exact slice and cannot identify
+///   the next sibling. Each child in a remainder vector must also occupy at least
+///   one byte, so an empty tail unambiguously means zero entries.
 #[derive(Clone, Copy, Debug)]
 pub struct VariableLayoutSlice<'a, T>
 where
@@ -114,8 +135,9 @@ where
     ///
     /// Returns the item at `index`.
     ///
-    /// A remainder vector with a known fixed width jumps directly to the record.
-    /// Otherwise this walks `index` preceding records.
+    /// In a remainder vector with a known fixed element width, the byte offset
+    /// `index * width` locates the record in O(1). Otherwise, an in-bounds lookup
+    /// is linear in `index` because it decodes each preceding record to find the next.
     ///
     pub fn get(&self, index: usize) -> Option<T::View<'a>> {
         if index >= self.len {
