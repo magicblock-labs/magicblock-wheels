@@ -2,12 +2,13 @@
 //!
 //! # Choosing a Layout Macro
 //!
-//! Wheels provides two layout macros:
+//! Wheels provides macros for struct and enum layouts:
 //!
 //! - [`fixed_offset_layout!`](crate::fixed_offset_layout), for stable field
 //!   offsets and reserved storage.
 //! - [`variable_offset_layout!`](crate::variable_offset_layout), for compact
 //!   encodings where later field offsets may depend on earlier field lengths.
+//! - [`#[enum_layout]`](crate::enum_layout), for choosing between payloads by wire tag or exact length.
 //!
 //! ## Practical Guidelines
 //!
@@ -49,6 +50,12 @@
 //!     with older compact encodings. Because it omits option tags, decoding depends
 //!     on the total encoded length. That is why it is not available with Vec fields
 //!     and why the macro rejects ambiguous option-size combinations.
+//!
+//! - Use [`#[enum_layout]`](crate::enum_layout) when the bytes represent **one of several variants**.
+//!   - Use the default one-byte tag for new formats. Each variant has an explicit, stable ID.
+//!   - Use `discriminator = len` for formats where each variant already has a distinct fixed payload length.
+//!   - In a variable-offset struct, a self-delimiting enum can precede other fields. Mark a final
+//!     exact-length enum field `#[remainder]` so the parent supplies its boundary.
 //!
 //! ## Using layout views
 //!
@@ -330,6 +337,14 @@ use crate::DataLayoutError;
 // `len_width + max_len * elem_size`, so accepting the full `u64::MAX` range
 // would make those bounds overflow instead of being useful API.
 pub(super) const MAX_SUPPORTED_VEC_LEN: usize = u32::MAX as usize;
+
+mod enum_layout;
+pub use enum_layout::EnumLayout;
+#[doc(hidden)]
+pub use enum_layout::{
+    check_variant_lengths as __check_variant_lengths, enum_buffer_offset as __enum_buffer_offset,
+    variant_len_bound as __variant_len_bound,
+};
 
 mod extendable_vec;
 mod fixed_capacity_vec;

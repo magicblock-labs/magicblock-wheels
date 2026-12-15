@@ -13,6 +13,7 @@ pub enum DataLayoutError {
     TruncatedVectorPayload = DataLayoutError::MIN + 9,
     InvalidImplicitOptionEncoding = DataLayoutError::MIN + 10,
     MissingCapacityHeader = DataLayoutError::MIN + 11,
+    InvalidEnumTag = DataLayoutError::MIN + 12,
 }
 
 impl DataLayoutError {
@@ -60,6 +61,7 @@ impl core::convert::TryFrom<u32> for DataLayoutError {
                 Ok(Self::InvalidImplicitOptionEncoding)
             }
             x if x == Self::MissingCapacityHeader as u32 => Ok(Self::MissingCapacityHeader),
+            x if x == Self::InvalidEnumTag as u32 => Ok(Self::InvalidEnumTag),
             _ => Err(()),
         }
     }
@@ -81,6 +83,7 @@ impl core::convert::TryFrom<pinocchio::error::ProgramError> for DataLayoutError 
 impl pinocchio::error::ToStr for DataLayoutError {
     fn to_str(&self) -> &'static str {
         match self {
+            Self::InvalidEnumTag => "Invalid enum tag",
             Self::InvalidDataLength => "Invalid data length",
             Self::InvalidBufferOffset => "Invalid buffer offset",
             Self::InvalidOptionTag => "Invalid option tag",

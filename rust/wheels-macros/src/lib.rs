@@ -2,6 +2,7 @@ use proc_macro::TokenStream;
 use syn::{parse_macro_input, ItemStruct};
 
 mod common;
+mod enum_layout;
 mod fixed_offset_layout;
 mod variable_offset_layout;
 
@@ -322,6 +323,10 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     `false` and any non-zero byte decodes as `true`.
 ///   - `Vec<bool>` is intentionally not supported by `variable_offset_layout`
 ///     because its current view API exposes borrowed slices for `Vec` fields.
+///   - A field such as `action: Action` can hold an `#[enum_layout]` enum. Use a
+///     self-delimiting enum if other fields follow. A final `#[remainder] action: Action`
+///     supplies an exact frame, including for `discriminator = len`. Direct enum fields
+///     require the parent to use the default tagged option encoding.
 ///   - Plain `Pubkey`/`Address` and `Option<Pubkey>`/`Option<Address>` are supported.
 ///     `Pubkey` is encoded as 32 raw bytes and views return borrowed keys.
 ///   - `Vec<Pubkey>`/`Vec<Address>` is supported and views return borrowed key
@@ -416,4 +421,44 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
+}
+
+/// Declares an enum wire format and generates a matching borrowed `NameView`.
+///
+/// | Declaration | Bytes | How to choose |
+/// |---|---|---|
+/// | `#[enum_layout]` or `#[enum_layout(discriminator = tag)]` | `[tag][payload]` | Use for new formats. Assign each variant a distinct `#[tag = N]` in `0..=255`. Two variants may wrap the same layout. |
+/// | `#[enum_layout(discriminator = len)]` | `[payload]` | Use when the caller supplies an exact frame and each variant has a distinct fixed encoded length. A unit variant occupies zero bytes. |
+///
+/// A variant can be a unit or wrap one Wheels layout. Matching the generated
+/// view gives access to the child view, including its original payload bytes.
+/// A tagged child normally implements `PrefixDecodable`. Mark a variant with
+/// `#[remainder]` when its child needs an exact slice. The entire tagged enum
+/// then uses exact decoding. Payloads with numeric buffer offsets must agree
+/// on the start of the enum, accounting for the tag byte.
+///
+/// In a variable-offset struct, a self-delimiting enum field can appear before
+/// another field. Use `#[remainder]` on a final enum field that needs exact
+/// framing. Direct enum fields in fixed-offset structs are unsupported.
+///
+/// ```ignore
+/// #[enum_layout]
+/// enum Action {
+///     #[tag = 1]
+///     Stop,
+///     #[tag = 7]
+///     Move(MoveArgs),
+/// }
+/// let (action, next) = Action::decode_prefix(&[7, 42, 9])?;
+/// if let ActionView::Move(args) = action {
+///     assert_eq!(args.bytes(), &[42]);
+/// }
+/// assert_eq!(next, &[9]);
+/// ```
+#[proc_macro_attribute]
+pub fn enum_layout(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as syn::ItemEnum);
+    enum_layout::expand(attr.into(), input)
+        .unwrap_or_else(|err| err.to_compile_error())
+        .into()
 }
