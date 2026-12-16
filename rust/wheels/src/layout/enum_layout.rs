@@ -26,6 +26,32 @@
 /// # Ok::<(), wheels::DataLayoutError>(())
 /// ```
 ///
+/// Named variants declare their own field layout. Here both variants hold a
+/// vector, but only `Reserved` reserves space for unused elements. The tag
+/// occupies one byte before either payload.
+///
+/// ```
+/// # extern crate alloc;
+/// use wheels::{enum_layout, layout::{Decodable, Encodable}};
+///
+/// #[enum_layout(buffer_offset = any)]
+/// pub enum Message {
+///     #[fixed_offset_layout]
+///     Reserved { #[capacity = 3] items: Vec<u8> },
+///     #[variable_offset_layout]
+///     Batch { #[flexible = 1] items: Vec<u8> },
+/// }
+///
+/// assert_eq!(Message::Reserved { items: vec![9] }.encode()?, [0, 1, 9, 0, 0]);
+/// let wire = Message::Batch { items: vec![9] }.encode()?;
+/// assert_eq!(wire, [1, 1, 9]);
+/// let MessageView::Batch(args) = Message::decode(&wire)? else { panic!("expected Batch") };
+/// let args: MessageBatchView<'_> = args;
+/// assert_eq!(args.items(), &[9]);
+/// assert_eq!(args.bytes(), &wire[1..]);
+/// # Ok::<(), wheels::DataLayoutError>(())
+/// ```
+///
 /// Appending a variant preserves earlier wire tags. Explicit tags are unsupported.
 ///
 /// ```compile_fail

@@ -1,9 +1,10 @@
-use crate::common::{comptime_checks, strip_field_attr, vec_inner, BufferOffset};
+use crate::common::{comptime_checks, strip_field_attr, vec_inner, BufferOffset, StructEncoder};
+use crate::{fixed_offset_layout, variable_offset_layout};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{
-    parse::Parser, punctuated::Punctuated, Expr, Fields, Ident, ItemEnum, MetaNameValue, Token,
-    Type,
+    ext::IdentExt, parse::Parser, punctuated::Punctuated, Expr, Fields, Ident, ItemEnum,
+    MetaNameValue, Token, Type,
 };
 
 /// A tag selects a variant before the payload is read. A length selects it
@@ -63,8 +64,8 @@ enum VariantPayload<'a> {
     /// A unit variant has no payload.
     Unit,
 
-    /// A tuple variant uses its child's layout.
-    Layout(&'a Type),
+    /// A tuple or named variant uses the declared or generated payload layout.
+    Layout(&'a Type, Option<&'a InlinePayload>),
 
     /// A tagged `#[remainder] Data(Vec<u8>)` borrows the rest of the frame.
     RemainderBytes,
@@ -73,9 +74,103 @@ enum VariantPayload<'a> {
 impl<'a> VariantPayload<'a> {
     fn layout(self) -> Option<&'a Type> {
         match self {
-            Self::Layout(ty) => Some(ty),
+            Self::Layout(ty, _) => Some(ty),
             Self::Unit | Self::RemainderBytes => None,
         }
+    }
+}
+
+/// An inline variant keeps its named fields on the enum. Its generated struct
+/// supplies the layout, borrowed view, and encoder for those same fields.
+struct InlinePayload {
+    ty: Type,
+    definition: TokenStream,
+    pattern: TokenStream,
+    encoder: StructEncoder,
+}
+
+impl InlinePayload {
+    fn expand(
+        parent: &Ident,
+        vis: &syn::Visibility,
+        variant: &mut syn::Variant,
+        offset: Option<usize>,
+    ) -> syn::Result<Option<Self>> {
+        let is_layout = |attr: &syn::Attribute| {
+            attr.path().is_ident("fixed_offset_layout")
+                || attr.path().is_ident("variable_offset_layout")
+        };
+        let mut layouts = variant.attrs.iter().filter(|attr| is_layout(attr));
+        let layout = layouts.next();
+        let Fields::Named(fields) = &mut variant.fields else {
+            return match layout {
+                Some(attr) => Err(syn::Error::new_spanned(
+                    attr,
+                    "only named variants take a layout attribute",
+                )),
+                None => Ok(None),
+            };
+        };
+        if variant.ident.unraw() == "View" {
+            return Err(syn::Error::new_spanned(
+                &variant.ident,
+                format!("an inline variant named `View` would also generate `{parent}View`. Use `View(ViewArgs)` with a separate payload type"),
+            ));
+        }
+        let layout =
+            layout.ok_or_else(|| {
+                syn::Error::new_spanned(&variant.ident,
+            "choose #[fixed_offset_layout] or #[variable_offset_layout] for this named variant")
+            })?;
+        if let Some(second) = layouts.next() {
+            return Err(syn::Error::new_spanned(
+                second,
+                "choose exactly one layout for this variant",
+            ));
+        }
+        let mut options = Punctuated::<MetaNameValue, Token![,]>::new();
+        if !matches!(layout.meta, syn::Meta::Path(_)) {
+            options = layout.parse_args_with(Punctuated::parse_terminated)?;
+        }
+        if let Some(arg) = options
+            .iter()
+            .find(|arg| arg.path.is_ident("buffer_offset"))
+        {
+            return Err(syn::Error::new_spanned(
+                arg,
+                "the enum determines the inline payload's buffer_offset",
+            ));
+        }
+        let offset = offset.map_or_else(|| quote!(any), |n| quote!(#n));
+        let options = quote!(buffer_offset = #offset, #options).to_string();
+
+        let name = format_ident!("{}{}", parent, variant.ident);
+        let doc = format!("Payload of [`{parent}::{}`].", variant.ident);
+        let mut item: syn::ItemStruct = syn::parse_quote!(#[doc = #doc] #vis struct #name #fields);
+        for field in &mut item.fields {
+            field.vis = vis.clone();
+        }
+        let ((definition, encoder), attributes) = if layout.path().is_ident("fixed_offset_layout") {
+            (
+                fixed_offset_layout::expand_with_encoder(&options, &item)?,
+                fixed_offset_layout::FIELD_ATTRIBUTES,
+            )
+        } else {
+            (
+                variable_offset_layout::expand_with_encoder(&options, &item)?,
+                variable_offset_layout::FIELD_ATTRIBUTES,
+            )
+        };
+        for field in &mut fields.named {
+            strip_field_attr(&mut field.attrs, attributes);
+        }
+        variant.attrs.retain(|attr| !is_layout(attr));
+        Ok(Some(Self {
+            ty: syn::parse_quote!(#name),
+            definition,
+            pattern: StructEncoder::pattern(fields),
+            encoder,
+        }))
     }
 }
 
@@ -88,16 +183,21 @@ struct Variant<'a> {
 }
 
 impl<'a> Variant<'a> {
-    fn parse(variant: &'a syn::Variant, tag: Option<u8>) -> syn::Result<Self> {
-        let mut payload = match &variant.fields {
-            Fields::Unit => VariantPayload::Unit,
-            Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                VariantPayload::Layout(&fields.unnamed[0].ty)
+    fn parse(
+        variant: &'a syn::Variant,
+        tag: Option<u8>,
+        inline: Option<&'a InlinePayload>,
+    ) -> syn::Result<Self> {
+        let mut payload = match (inline, &variant.fields) {
+            (Some(inline), _) => VariantPayload::Layout(&inline.ty, Some(inline)),
+            (None, Fields::Unit) => VariantPayload::Unit,
+            (None, Fields::Unnamed(fields)) if fields.unnamed.len() == 1 => {
+                VariantPayload::Layout(&fields.unnamed[0].ty, None)
             }
-            fields => {
+            (_, fields) => {
                 return Err(syn::Error::new_spanned(
                     fields,
-                    "use a unit variant or a tuple variant with one payload",
+                    "a tuple variant must wrap exactly one layout",
                 ))
             }
         };
@@ -123,7 +223,7 @@ impl<'a> Variant<'a> {
                 }
                 payload = match payload {
                     // The encoder type-checks the slice as bytes, including aliases for u8.
-                    VariantPayload::Layout(ty) if vec_inner(ty, "enum_layout")?.is_some() => {
+                    VariantPayload::Layout(ty, None) if vec_inner(ty, "enum_layout")?.is_some() => {
                         VariantPayload::RemainderBytes
                     }
                     VariantPayload::RemainderBytes => {
@@ -155,14 +255,22 @@ impl<'a> Variant<'a> {
         })
     }
 
+    fn binding(&self) -> TokenStream {
+        match self.payload {
+            VariantPayload::Layout(_, Some(inline)) => inline.pattern.clone(),
+            VariantPayload::Unit => quote!(),
+            _ => quote!((value)),
+        }
+    }
+
     fn decode(&self, view: &Ident, read_prefix: bool) -> TokenStream {
         let id = self.name;
         match self.payload {
-            VariantPayload::Layout(ty) if read_prefix => quote! {
+            VariantPayload::Layout(ty, _) if read_prefix => quote! {
                 let (value, remaining) = ::wheels::layout::__enum_decode::Payload::<#ty>::read(payload)?;
                 Ok((#view::#id(value), remaining))
             },
-            VariantPayload::Layout(ty) => {
+            VariantPayload::Layout(ty, _) => {
                 quote!(<#ty as ::wheels::layout::Decodable>::decode(payload).map(#view::#id))
             }
             VariantPayload::RemainderBytes => quote!(Ok(#view::#id(payload))),
@@ -183,14 +291,15 @@ fn select_variant(
 ) -> TokenStream {
     if let [variant] = variants {
         let name = variant.name;
+        let binding = variant.binding();
         let bind = (!matches!(variant.payload, VariantPayload::Unit))
-            .then(|| quote!(let Self::#name(value) = self;));
+            .then(|| quote!(let Self::#name #binding = self;));
         let body = body(variant);
         return quote!(#bind #body);
     }
     let cases = variants.iter().map(|variant| {
         let name = variant.name;
-        let binding = (!matches!(variant.payload, VariantPayload::Unit)).then(|| quote!((value)));
+        let binding = variant.binding();
         let body = body(variant);
         quote!(Self::#name #binding => { #body },)
     });
@@ -213,11 +322,19 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         ));
     }
     let tagged = discriminator == Discriminator::Tag;
+    let header = usize::from(tagged);
+    let payload_offset = buffer_offset.value().map(|n| (n + header) % 8);
+    let inline_payloads = input
+        .variants
+        .iter_mut()
+        .map(|variant| InlinePayload::expand(&input.ident, &input.vis, variant, payload_offset))
+        .collect::<syn::Result<Vec<_>>>()?;
     let variants = input
         .variants
         .iter()
+        .zip(&inline_payloads)
         .enumerate()
-        .map(|(index, variant)| {
+        .map(|(index, (variant, inline))| {
             let tag = if tagged {
                 Some(u8::try_from(index).map_err(|_| {
                     syn::Error::new_spanned(
@@ -228,13 +345,12 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             } else {
                 None
             };
-            Variant::parse(variant, tag)
+            Variant::parse(variant, tag, inline.as_ref())
         })
         .collect::<syn::Result<Vec<_>>>()?;
 
     let name = &input.ident;
     let vis = &input.vis;
-    let header = usize::from(tagged);
     let payloads: Vec<_> = variants.iter().filter_map(|v| v.payload.layout()).collect();
     let has_remainder = variants
         .iter()
@@ -249,18 +365,15 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
     let lifetime = (!all_unit).then(|| quote!(<'a>));
 
     let layout_placement = buffer_offset.layout_placement_impl(name);
-    let (offset, requirement) = match buffer_offset {
-        BufferOffset::Any => (
+    let (offset, requirement) = match payload_offset {
+        None => (
             quote!(::core::option::Option::None),
             "`buffer_offset = any`".to_owned(),
         ),
-        BufferOffset::Fixed(start) => {
-            let offset = (start + header) % 8;
-            (
-                quote!(::core::option::Option::Some(#offset)),
-                format!("`buffer_offset = any` or `buffer_offset = {offset}`"),
-            )
-        }
+        Some(offset) => (
+            quote!(::core::option::Option::Some(#offset)),
+            format!("`buffer_offset = any` or `buffer_offset = {offset}`"),
+        ),
     };
     let placement_checks = variants.iter().filter_map(|variant| {
         let ty = variant.payload.layout()?;
@@ -280,7 +393,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
     for variant in &variants {
         let (min, max) = match variant.payload {
             VariantPayload::Unit => (quote!(0usize), quote!(0usize)),
-            VariantPayload::Layout(ty) => (
+            VariantPayload::Layout(ty, _) => (
                 quote!(<#ty as ::wheels::layout::LayoutBounds>::MIN_DATA_LEN),
                 quote!(<#ty as ::wheels::layout::LayoutBounds>::MAX_DATA_LEN),
             ),
@@ -313,11 +426,15 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             VariantPayload::RemainderBytes => {
                 quote!(#finish ::core::result::Result::Ok(1 + value.len()))
             }
-            VariantPayload::Layout(_) => quote!(::wheels::layout::Encodable::encoded_len(value)),
+            VariantPayload::Layout(_, Some(inline)) => inline.encoder.encoded_len.clone(),
+            VariantPayload::Layout(_, None) => {
+                quote!(::wheels::layout::Encodable::encoded_len(value))
+            }
         });
         if add_tag_to_payload {
             quote! {
-                let payload_len = { #len }?;
+                let payload_len: ::core::result::Result<usize, ::wheels::DataLayoutError> = { #len };
+                let payload_len = payload_len?;
                 payload_len.checked_add(1).ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)
             }
         } else {
@@ -338,7 +455,10 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             let write_tag = variant.tag.map(|tag| quote!(*first = #tag;));
             let write_payload = match variant.payload {
                 VariantPayload::Unit => quote!(::core::result::Result::Ok(out)),
-                VariantPayload::Layout(_) => {
+                VariantPayload::Layout(_, Some(inline)) => {
+                    inline.encoder.encode_to(&inline.encoder.encoded_len)
+                }
+                VariantPayload::Layout(_, None) => {
                     quote!(::wheels::layout::Encodable::encode_to(value, out))
                 }
                 VariantPayload::RemainderBytes => quote! {
@@ -476,7 +596,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             let docs = &variant.docs;
             let payload = match variant.payload {
                 VariantPayload::Unit => quote!(),
-                VariantPayload::Layout(ty) => quote!((<#ty as ::wheels::layout::Decodable>::View<'a>)),
+                VariantPayload::Layout(ty, _) => quote!((<#ty as ::wheels::layout::Decodable>::View<'a>)),
                 VariantPayload::RemainderBytes => quote!((&'a [u8])),
             };
             quote!(#(#docs)* #id #payload)
@@ -488,7 +608,12 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             #vis enum #view<'a> { #(#view_variants,)* }
         }
     });
+    let definitions = inline_payloads
+        .iter()
+        .flatten()
+        .map(|inline| &inline.definition);
     let generated = quote! {
+        #(#definitions)*
         #view_definition
 
         #layout_placement
@@ -575,6 +700,72 @@ mod tests {
             );
             let error = expand(attrs, input).unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn named_variants_require_one_layout_and_inherit_the_enum_offset() {
+        for (variant, expected) in [
+            (
+                quote!(
+                    #[fixed_offset_layout]
+                    View { id: u8 }
+                ),
+                "would also generate `ActionView`",
+            ),
+            (
+                quote!(
+                    #[variable_offset_layout]
+                    r#View { id: u8 }
+                ),
+                "would also generate `ActionView`",
+            ),
+            (
+                quote!(Read { byte: u8 }),
+                "choose #[fixed_offset_layout] or #[variable_offset_layout]",
+            ),
+            (
+                quote!(
+                    #[fixed_offset_layout]
+                    #[fixed_offset_layout]
+                    Read { byte: u8 }
+                ),
+                "choose exactly one layout",
+            ),
+            (
+                quote!(
+                    #[variable_offset_layout]
+                    #[fixed_offset_layout]
+                    Read { byte: u8 }
+                ),
+                "choose exactly one layout",
+            ),
+            (
+                quote!(
+                    #[variable_offset_layout(buffer_offset = any)]
+                    Read { byte: u8 }
+                ),
+                "the enum determines",
+            ),
+            (
+                quote!(
+                    #[fixed_offset_layout]
+                    Read(Byte)
+                ),
+                "only named variants",
+            ),
+            (
+                quote!(#[fixed_offset_layout] Read { #[capacity = 0] items: Vec<u8> }),
+                "requires a capacity",
+            ),
+            (
+                quote!(#[variable_offset_layout] Read { items: Vec<u8> }),
+                "require `#[flexible = N]`",
+            ),
+        ] {
+            let input = syn::parse_quote!(enum Action { #variant });
+            let err = expand(quote!(buffer_offset = any), input).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
         }
     }
 

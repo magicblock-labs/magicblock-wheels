@@ -439,6 +439,16 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
 /// A variant can wrap one Wheels layout. Matching the generated view gives
 /// access to its decoded payload. Generated views derive `Debug`, so a unit-only
 /// enum used as a variant payload must implement `Debug` too.
+///
+/// Named variants must choose exactly one of `#[fixed_offset_layout]` and
+/// `#[variable_offset_layout]`. Their fields follow the corresponding struct's
+/// encoding rules. The macro derives the payload offset from the enum placement
+/// and discriminator. For `Message::Batch { items }` it generates `MessageBatch`
+/// and `MessageBatchView<'a>`. Match `MessageView::Batch(args)` to call
+/// `args.items()` or borrow the encoded payload with `args.bytes()`.
+/// For a variant named `View`, use a unit or tuple variant such as `View(ViewArgs)`.
+/// An inline payload would take the decoded enum's `<Enum>View` name.
+///
 /// A tagged enum can also declare `#[remainder] Data(Vec<u8>)` directly on a
 /// variant. Its wire format is `[tag][bytes]`, with no count. Matching
 /// `NameView::Data(bytes)` yields an `&[u8]` borrowed from the exact frame.

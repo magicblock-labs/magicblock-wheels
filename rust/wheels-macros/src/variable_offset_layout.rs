@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::common::{
     any_child_placement_assertion, comptime_checks, ensure_allow_dead_code, impl_where_clause,
     is_bool, is_string, option_inner, parse_value_kind, strip_field_attr, usize_lit, vec_inner,
-    AccessMode, BufferOffset, FixedValueKind, MAX_SUPPORTED_VEC_LEN,
+    AccessMode, BufferOffset, FixedValueKind, StructEncoder, MAX_SUPPORTED_VEC_LEN,
 };
 use proc_macro2::Span;
 use quote::{format_ident, quote};
@@ -12,7 +12,7 @@ use syn::{
     ItemStruct, Lit, Meta, Token, Type,
 };
 
-const FIELD_ATTRIBUTES: &[&str] = &[
+pub(crate) const FIELD_ATTRIBUTES: &[&str] = &[
     "capacity",
     "extendable",
     "flexible",
@@ -29,6 +29,13 @@ pub(crate) fn expand_variable_offset_layout(
     attr: &str,
     input: &ItemStruct,
 ) -> syn::Result<proc_macro2::TokenStream> {
+    expand_with_encoder(attr, input).map(|(layout, _)| layout)
+}
+
+pub(crate) fn expand_with_encoder(
+    attr: &str,
+    input: &ItemStruct,
+) -> syn::Result<(proc_macro2::TokenStream, StructEncoder)> {
     let args = parse_args(attr)?;
     let mut emitted_input = input.clone();
     emitted_input
@@ -281,8 +288,9 @@ pub(crate) fn expand_variable_offset_layout(
                 #validate_step
             });
         }
-        encoded_len_steps.push(field_layout.gen_encoded_len_step(field_ident));
-        encode_steps.push(field_layout.gen_field_encode_step(field_ident));
+        let binding = StructEncoder::binding(index);
+        encoded_len_steps.push(field_layout.gen_encoded_len_step(field_ident, &binding));
+        encode_steps.push(field_layout.gen_field_encode_step(&binding));
         view_methods.push(field_layout.gen_view_methods(
             struct_name,
             field_ident,
@@ -295,6 +303,10 @@ pub(crate) fn expand_variable_offset_layout(
         }
     }
 
+    if fields.named.is_empty() {
+        min_datalen_expr = quote!(0usize);
+        max_datalen_expr = quote!(0usize);
+    }
     if has_remainder_vec {
         max_datalen = None;
         max_datalen_expr = quote!(usize::MAX);
@@ -422,7 +434,20 @@ pub(crate) fn expand_variable_offset_layout(
     };
 
     let checks = comptime_checks(quote!(#(#schema_checks)*));
-    Ok(quote! {
+    let encoder = StructEncoder::new(
+        struct_name,
+        quote! {
+            let mut len = 0usize;
+            #(#encoded_len_steps)*
+            Ok(len)
+        },
+        quote! {
+            let mut offset = 0usize;
+            #(#encode_steps)*
+        },
+    );
+    let encodable_impl = encoder.impl_for_struct(fields);
+    let layout = quote! {
         #emitted_input
         #layout_placement
         #checks
@@ -475,37 +500,7 @@ pub(crate) fn expand_variable_offset_layout(
             #implicit_len_helpers
         }
 
-        impl ::wheels::layout::Encodable for #struct_name {
-
-            fn encoded_len(
-                &self,
-            ) -> core::result::Result<usize, ::wheels::DataLayoutError> {
-                let mut len = 0usize;
-                #(#encoded_len_steps)*
-                Ok(len)
-            }
-
-            fn encode_to<'a>(
-                &self,
-                bytes: &'a mut [u8],
-            ) -> core::result::Result<&'a mut [u8], ::wheels::DataLayoutError> {
-                let encoded_len = self.encoded_len()?;
-                if bytes.len() < encoded_len {
-                    ::pinocchio_log::log!(
-                        "bytes [len={}] are too small to encode {} which needs {} bytes",
-                        bytes.len(),
-                        stringify!(#struct_name),
-                        encoded_len,
-                    );
-                    return Err(::wheels::DataLayoutError::OutputBufferTooSmall);
-                }
-                let (bytes, remaining) = bytes.split_at_mut(encoded_len);
-
-                let mut offset = 0usize;
-                #(#encode_steps)*
-                Ok(remaining)
-            }
-        }
+        #encodable_impl
 
         #decodable_impl
 
@@ -528,7 +523,8 @@ pub(crate) fn expand_variable_offset_layout(
 
             #(#view_methods)*
         }
-    })
+    };
+    Ok((layout, encoder))
 }
 
 /// How the generated view finds a field in the encoded record.
@@ -740,7 +736,11 @@ impl FieldLayout {
         }
     }
 
-    fn gen_encoded_len_step(&self, field_ident: &Ident) -> proc_macro2::TokenStream {
+    fn gen_encoded_len_step(
+        &self,
+        field_ident: &Ident,
+        binding: &Ident,
+    ) -> proc_macro2::TokenStream {
         match self {
             Self::Value { value, optional } => {
                 let value_size = usize_lit(value.size());
@@ -749,22 +749,22 @@ impl FieldLayout {
                         len += #value_size;
                     },
                     OptionalKind::Tagged => quote! {
-                        len += if self.#field_ident.is_some() { 1 + #value_size } else { 1 };
+                        len += if #binding.is_some() { 1 + #value_size } else { 1 };
                     },
                     OptionalKind::Implicit(_) | OptionalKind::Remainder => quote! {
-                        len += if self.#field_ident.is_some() { #value_size } else { 0 };
+                        len += if #binding.is_some() { #value_size } else { 0 };
                     },
                 }
             }
             Self::Enum { .. } => quote! {
-                len = len.checked_add(::wheels::layout::Encodable::encoded_len(&self.#field_ident)?)
+                len = len.checked_add(::wheels::layout::Encodable::encoded_len(#binding)?)
                     .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)?;
             },
             Self::FixedLayoutOption { ty, tagged } => {
                 let header = usize::from(*tagged);
                 quote! {
                     len += #header;
-                    if self.#field_ident.is_some() {
+                    if #binding.is_some() {
                         len += <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
                     }
                 }
@@ -774,7 +774,7 @@ impl FieldLayout {
                 let capacity = usize_lit(flexible.capacity());
                 match elem {
                     VecElementKind::VariableSizeLayout { .. } => quote! {
-                        let field_len = self.#field_ident.len();
+                        let field_len = #binding.len();
                         if field_len > #capacity {
                             ::pinocchio_log::log!(
                                 "Cannot encode field {}: len {} exceeds max {}",
@@ -787,7 +787,7 @@ impl FieldLayout {
                         len = len
                             .checked_add(#len_width)
                             .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)?;
-                        for value in self.#field_ident.iter() {
+                        for value in #binding.iter() {
                             len = len
                                 .checked_add(::wheels::layout::Encodable::encoded_len(value)?)
                                 .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)?;
@@ -796,7 +796,7 @@ impl FieldLayout {
                     _ => {
                         let elem_size = elem.size_expr();
                         quote! {
-                            let field_len = self.#field_ident.len();
+                            let field_len = #binding.len();
                             if field_len > #capacity {
                                 ::pinocchio_log::log!(
                                     "Cannot encode field {}: len {} exceeds max {}",
@@ -812,7 +812,7 @@ impl FieldLayout {
                 }
             }
             Self::RemainderLayoutVec { .. } => quote! {
-                for value in &self.#field_ident {
+                for value in #binding {
                     len = len.checked_add(::wheels::layout::Encodable::encoded_len(value)?)
                         .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)?;
                 }
@@ -822,7 +822,7 @@ impl FieldLayout {
                 quote! {
                     len = len
                         .checked_add(
-                            self.#field_ident
+                            #binding
                                 .len()
                                 .checked_mul(#elem_size)
                                 .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)?,
@@ -1142,30 +1142,30 @@ impl FieldLayout {
         }
     }
 
-    fn gen_field_encode_step(&self, field_ident: &Ident) -> proc_macro2::TokenStream {
+    fn gen_field_encode_step(&self, binding: &Ident) -> proc_macro2::TokenStream {
         match self {
             Self::Value { value, optional } => {
                 let value_size = usize_lit(value.size());
                 match optional {
                     OptionalKind::No => match value {
                         FixedValueKind::Bool { .. } => quote! {
-                            bytes[offset] = u8::from(self.#field_ident);
+                            bytes[offset] = u8::from(*#binding);
                             offset += 1;
                         },
                         FixedValueKind::Pubkey { .. } => quote! {
                             bytes[offset..offset + #value_size]
-                                .copy_from_slice(core::convert::AsRef::<[u8]>::as_ref(&self.#field_ident));
+                                .copy_from_slice(core::convert::AsRef::<[u8]>::as_ref(#binding));
                             offset += #value_size;
                         },
                         _ => quote! {
                             bytes[offset..offset + #value_size]
-                                .copy_from_slice(::bytemuck::bytes_of(&self.#field_ident));
+                                .copy_from_slice(::bytemuck::bytes_of(#binding));
                             offset += #value_size;
                         },
                     },
                     OptionalKind::Tagged => match value {
                         FixedValueKind::Bool { .. } => quote! {
-                            if let core::option::Option::Some(value) = &self.#field_ident {
+                            if let core::option::Option::Some(value) = #binding {
                                 bytes[offset] = 1;
                                 bytes[offset + 1] = u8::from(*value);
                                 offset += 2;
@@ -1175,7 +1175,7 @@ impl FieldLayout {
                             }
                         },
                         FixedValueKind::Pubkey { .. } => quote! {
-                            if let core::option::Option::Some(value) = &self.#field_ident {
+                            if let core::option::Option::Some(value) = #binding {
                                 bytes[offset] = 1;
                                 bytes[offset + 1..offset + 1 + #value_size]
                                     .copy_from_slice(core::convert::AsRef::<[u8]>::as_ref(value));
@@ -1186,7 +1186,7 @@ impl FieldLayout {
                             }
                         },
                         _ => quote! {
-                            if let core::option::Option::Some(value) = &self.#field_ident {
+                            if let core::option::Option::Some(value) = #binding {
                                 bytes[offset] = 1;
                                 bytes[offset + 1..offset + 1 + #value_size]
                                     .copy_from_slice(::bytemuck::bytes_of(value));
@@ -1199,20 +1199,20 @@ impl FieldLayout {
                     },
                     OptionalKind::Implicit(_) | OptionalKind::Remainder => match value {
                         FixedValueKind::Bool { .. } => quote! {
-                            if let core::option::Option::Some(value) = &self.#field_ident {
+                            if let core::option::Option::Some(value) = #binding {
                                 bytes[offset] = u8::from(*value);
                                 offset += 1;
                             }
                         },
                         FixedValueKind::Pubkey { .. } => quote! {
-                            if let core::option::Option::Some(value) = &self.#field_ident {
+                            if let core::option::Option::Some(value) = #binding {
                                 bytes[offset..offset + #value_size]
                                     .copy_from_slice(core::convert::AsRef::<[u8]>::as_ref(value));
                                 offset += #value_size;
                             }
                         },
                         _ => quote! {
-                            if let core::option::Option::Some(value) = &self.#field_ident {
+                            if let core::option::Option::Some(value) = #binding {
                                 bytes[offset..offset + #value_size]
                                     .copy_from_slice(::bytemuck::bytes_of(value));
                                 offset += #value_size;
@@ -1222,19 +1222,19 @@ impl FieldLayout {
                 }
             }
             Self::Enum { .. } => quote! {
-                let unwritten = ::wheels::layout::Encodable::encode_to(&self.#field_ident, &mut bytes[offset..])?.len();
+                let unwritten = ::wheels::layout::Encodable::encode_to(#binding, &mut bytes[offset..])?.len();
                 offset = bytes.len() - unwritten;
             },
             Self::FixedLayoutOption { ty, tagged } => {
                 let write_tag = tagged.then(|| {
                     quote! {
-                        bytes[offset] = u8::from(self.#field_ident.is_some());
+                        bytes[offset] = u8::from(#binding.is_some());
                         offset += 1;
                     }
                 });
                 quote! {
                     #write_tag
-                    if let core::option::Option::Some(value) = &self.#field_ident {
+                    if let core::option::Option::Some(value) = #binding {
                         let end = offset + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
                         let remaining = ::wheels::layout::Encodable::encode_to(value, &mut bytes[offset..end])?;
                         if !remaining.is_empty() {
@@ -1248,12 +1248,12 @@ impl FieldLayout {
                 let len_width = usize_lit(flexible.len_width);
                 match elem {
                     VecElementKind::VariableSizeLayout { .. } => quote! {
-                        let field_len = self.#field_ident.len();
+                        let field_len = #binding.len();
                         let len_header = (field_len as u64).to_le_bytes();
                         bytes[offset..offset + #len_width]
                             .copy_from_slice(&len_header[..#len_width]);
                         offset += #len_width;
-                        for value in self.#field_ident.iter() {
+                        for value in #binding.iter() {
                             let before_offset = offset;
                             let remaining = ::wheels::layout::Encodable::encode_to(
                                 value,
@@ -1271,7 +1271,7 @@ impl FieldLayout {
                         let elem_size = elem.size_expr();
                         match elem {
                             VecElementKind::FixedValue(_) => quote! {
-                                let field_len = self.#field_ident.len();
+                                let field_len = #binding.len();
                                 let len_header = (field_len as u64).to_le_bytes();
                                 bytes[offset..offset + #len_width]
                                     .copy_from_slice(&len_header[..#len_width]);
@@ -1279,18 +1279,18 @@ impl FieldLayout {
                                 let end = start + field_len * #elem_size;
                                 if field_len != 0 {
                                     bytes[start..end]
-                                        .copy_from_slice(::bytemuck::cast_slice(self.#field_ident.as_slice()));
+                                        .copy_from_slice(::bytemuck::cast_slice(#binding.as_slice()));
                                 }
                                 offset = end;
                             },
                             VecElementKind::FixedSizeLayout { .. } => quote! {
-                                let field_len = self.#field_ident.len();
+                                let field_len = #binding.len();
                                 let len_header = (field_len as u64).to_le_bytes();
                                 bytes[offset..offset + #len_width]
                                     .copy_from_slice(&len_header[..#len_width]);
                                 let start = offset + #len_width;
                                 let end = start + field_len * #elem_size;
-                                for (index, value) in self.#field_ident.iter().enumerate() {
+                                for (index, value) in #binding.iter().enumerate() {
                                     let element_start = start + index * #elem_size;
                                     let element_end = element_start + #elem_size;
                                     let remaining = ::wheels::layout::Encodable::encode_to(
@@ -1310,7 +1310,7 @@ impl FieldLayout {
             }
             Self::RemainderLayoutVec { .. } => quote! {
                 let mut tail = &mut bytes[offset..];
-                for value in &self.#field_ident {
+                for value in #binding {
                     let before = tail.len();
                     tail = ::wheels::layout::Encodable::encode_to(value, tail)?;
                     if tail.len() >= before {
@@ -1324,10 +1324,10 @@ impl FieldLayout {
             Self::RemainderVec { elem } => {
                 let elem_size = elem.size_expr();
                 quote! {
-                    let end = offset + self.#field_ident.len() * #elem_size;
-                    if !self.#field_ident.is_empty() {
+                    let end = offset + #binding.len() * #elem_size;
+                    if !#binding.is_empty() {
                         bytes[offset..end]
-                            .copy_from_slice(::bytemuck::cast_slice(self.#field_ident.as_slice()));
+                            .copy_from_slice(::bytemuck::cast_slice(#binding.as_slice()));
                     }
                     offset = end;
                 }
