@@ -22,6 +22,7 @@ enum Switch {
 fn unit_variants_use_one_byte() {
     assert_eq!(Switch::DATA_LEN, 1);
     assert_eq!(Switch::FIXED_DATA_LEN, Some(1));
+    assert_eq!(Switch::Off.encoded_len(), Ok(1));
     assert_eq!(Switch::On.encode().unwrap(), &[0]);
     assert_eq!(Switch::BUFFER_OFFSET, Some(0));
     let bytes = Aligned([1, 1]);
@@ -172,6 +173,7 @@ fn tagged_payload_finds_the_next_field_and_preserves_the_suffix() {
         (Action::Clear, vec![0]),
         (Action::Append(CountedBytes { data: vec![] }), vec![2, 0]),
     ] {
+        assert_eq!(action.encoded_len(), Ok(wire.len()));
         let mut out = vec![0xba; wire.len() + 1];
         assert_eq!(action.encode_to(&mut out).unwrap(), &[0xba]);
         assert_eq!(out[..wire.len()], wire);
@@ -199,6 +201,10 @@ fn tagged_payload_finds_the_next_field_and_preserves_the_suffix() {
             _ => panic!("wrong action variant"),
         }
     }
+    assert_eq!(
+        Action::Write(CountedBytes { data: vec![0; 256] }).encoded_len(),
+        Err(DataLayoutError::LengthExceedsCapacity)
+    );
     assert_eq!(
         Action::decode(&[]).unwrap_err(),
         DataLayoutError::TruncatedPayload

@@ -155,23 +155,46 @@ impl<'a> Variant<'a> {
         })
     }
 
-    fn decode(&self, view: &Ident) -> TokenStream {
+    fn decode(&self, view: &Ident, read_prefix: bool) -> TokenStream {
         let id = self.name;
-        match (self.tag, self.payload) {
-            (Some(_), VariantPayload::Layout(ty)) => quote! {
+        match self.payload {
+            VariantPayload::Layout(ty) if read_prefix => quote! {
                 let (value, remaining) = ::wheels::layout::__enum_decode::Payload::<#ty>::read(payload)?;
                 Ok((#view::#id(value), remaining))
             },
-            (Some(_), VariantPayload::Unit) => quote!(Ok((#view::#id, payload))),
-            (_, VariantPayload::RemainderBytes) => {
-                quote!(Ok((#view::#id(payload), &payload[payload.len()..])))
-            }
-            (None, VariantPayload::Layout(ty)) => {
+            VariantPayload::Layout(ty) => {
                 quote!(<#ty as ::wheels::layout::Decodable>::decode(payload).map(#view::#id))
             }
-            (None, VariantPayload::Unit) => quote!(Ok(#view::#id)),
+            VariantPayload::RemainderBytes => quote!(Ok(#view::#id(payload))),
+            VariantPayload::Unit if read_prefix => quote!(Ok((#view::#id, payload))),
+            VariantPayload::Unit if self.tag.is_some() => quote! {
+                if payload.is_empty() { Ok(#view::#id) }
+                else { Err(::wheels::DataLayoutError::InvalidDataLength) }
+            },
+            VariantPayload::Unit => quote!(Ok(#view::#id)),
         }
     }
+}
+
+/// A single variant can bind its payload directly. Only a choice of variants needs a match.
+fn select_variant(
+    variants: &[Variant<'_>],
+    body: impl Fn(&Variant<'_>) -> TokenStream,
+) -> TokenStream {
+    if let [variant] = variants {
+        let name = variant.name;
+        let bind = (!matches!(variant.payload, VariantPayload::Unit))
+            .then(|| quote!(let Self::#name(value) = self;));
+        let body = body(variant);
+        return quote!(#bind #body);
+    }
+    let cases = variants.iter().map(|variant| {
+        let name = variant.name;
+        let binding = (!matches!(variant.payload, VariantPayload::Unit)).then(|| quote!((value)));
+        let body = body(variant);
+        quote!(Self::#name #binding => { #body },)
+    });
+    quote!(match self { #(#cases)* })
 }
 
 /// Generates the owned encoder and the matching enum of borrowed payload views.
@@ -218,6 +241,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         .iter()
         .any(|v| matches!(v.payload, VariantPayload::RemainderBytes));
     let all_unit = payloads.is_empty() && !has_remainder;
+    let read_prefix = tagged && !has_remainder;
     let lifetime = (!all_unit).then(|| quote!(<'a>));
 
     let layout_placement = buffer_offset.layout_placement_impl(name);
@@ -246,15 +270,12 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
     });
 
     let mut view_variants = Vec::new();
-    let mut encoded_lens = Vec::new();
-    let mut encoders = Vec::new();
     let mut decoders = Vec::new();
     let mut min_lens = Vec::new();
     let mut max_lens = Vec::new();
     let mut lengths = Vec::new();
     for variant in &variants {
         let id = variant.name;
-        let binding = (!matches!(variant.payload, VariantPayload::Unit)).then(|| quote!((value)));
         let docs = &variant.docs;
         let view_payload = match variant.payload {
             VariantPayload::Unit => quote!(),
@@ -262,32 +283,6 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             VariantPayload::RemainderBytes => quote!((&'a [u8])),
         };
         view_variants.push(quote!(#(#docs)* #id #view_payload));
-        let (child_len, write_payload) = match variant.payload {
-            VariantPayload::Unit => (quote!(0usize), quote!(Ok(out))),
-            VariantPayload::Layout(_) => (
-                quote!(::wheels::layout::Encodable::encoded_len(value)?),
-                quote!(::wheels::layout::Encodable::encode_to(value, out)),
-            ),
-            VariantPayload::RemainderBytes => (
-                quote!(value.len()),
-                quote! {
-                    let (payload, remaining) = out.split_at_mut_checked(value.len())
-                        .ok_or(::wheels::DataLayoutError::OutputBufferTooSmall)?;
-                    payload.copy_from_slice(value.as_slice());
-                    Ok(remaining)
-                },
-            ),
-        };
-        encoded_lens.push(quote! {
-            Self::#id #binding => (#child_len).checked_add(#header)
-                .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)
-        });
-        let write_tag = variant.tag.map(|tag| quote! {
-            let (first, out) = out.split_first_mut().ok_or(::wheels::DataLayoutError::OutputBufferTooSmall)?;
-            *first = #tag;
-        });
-        encoders.push(quote!(Self::#id #binding => { #write_tag #write_payload }));
-
         let (min, max) = match variant.payload {
             VariantPayload::Unit => (quote!(0usize), quote!(0usize)),
             VariantPayload::Layout(ty) => (
@@ -309,9 +304,58 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             lengths.push(len.clone());
             len
         };
-        let decode = variant.decode(&view);
+        let decode = variant.decode(&view, read_prefix);
         decoders.push(quote!(#key => { #decode }));
     }
+    let encoded_len = if all_unit {
+        quote!(::core::result::Result::Ok(#header))
+    } else {
+        let add_tag_to_payload = tagged && !payloads.is_empty();
+        let finish = add_tag_to_payload.then(|| quote!(return));
+        let len = select_variant(&variants, |variant| match variant.payload {
+            VariantPayload::Unit => quote!(#finish ::core::result::Result::Ok(#header)),
+            // A byte Vec fits in isize::MAX, so its one-byte tag always fits in usize.
+            VariantPayload::RemainderBytes => {
+                quote!(#finish ::core::result::Result::Ok(1 + value.len()))
+            }
+            VariantPayload::Layout(_) => quote!(::wheels::layout::Encodable::encoded_len(value)),
+        });
+        if add_tag_to_payload {
+            quote! {
+                let payload_len = { #len }?;
+                payload_len.checked_add(1).ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)
+            }
+        } else {
+            len
+        }
+    };
+    let split_tag = tagged.then(|| quote! {
+        let (first, out) = out.split_first_mut().ok_or(::wheels::DataLayoutError::OutputBufferTooSmall)?;
+    });
+    let encode = if all_unit && tagged {
+        let tag = select_variant(&variants, |variant| {
+            let tag = variant.tag;
+            quote!(#tag)
+        });
+        quote! { *first = #tag; ::core::result::Result::Ok(out) }
+    } else {
+        select_variant(&variants, |variant| {
+            let write_tag = variant.tag.map(|tag| quote!(*first = #tag;));
+            let write_payload = match variant.payload {
+                VariantPayload::Unit => quote!(::core::result::Result::Ok(out)),
+                VariantPayload::Layout(_) => {
+                    quote!(::wheels::layout::Encodable::encode_to(value, out))
+                }
+                VariantPayload::RemainderBytes => quote! {
+                    let (payload, remaining) = out.split_at_mut_checked(value.len())
+                        .ok_or(::wheels::DataLayoutError::OutputBufferTooSmall)?;
+                    payload.copy_from_slice(value.as_slice());
+                    ::core::result::Result::Ok(remaining)
+                },
+            };
+            quote!(#write_tag #write_payload)
+        })
+    };
     let dispatch = if tagged {
         let unknown = (variants.len() < 256)
             .then(|| quote!(_ => Err(::wheels::DataLayoutError::InvalidEnumTag)));
@@ -332,17 +376,17 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
                 }
         }
     });
-    let decoder = if tagged {
-        let self_delimiting = if has_remainder {
-            quote!(false)
+    let decoder = if read_prefix {
+        let self_delimiting = if all_unit {
+            quote!(true)
         } else {
             quote!({
                 #[allow(unused_imports)]
                 use ::wheels::layout::__enum_decode::ExactPayload as _;
-                true #(&& ::wheels::layout::__enum_decode::Payload::<#payloads>::SELF_DELIMITING)*
+                #(::wheels::layout::__enum_decode::Payload::<#payloads>::SELF_DELIMITING)&&*
             })
         };
-        quote! {
+        let tagged_decoder = quote! {
             impl ::wheels::layout::__enum_decode::Tagged for #name {
                 type Decoder = ::wheels::layout::__enum_decode::Decoder<Self, #self_delimiting>;
                 type View<'a> = #view #lifetime;
@@ -356,9 +400,9 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
                     #dispatch
                 }
             }
-
-            // A prefix-decodable enum already gets Decodable from the blanket impl.
-            // Supply exact decoding here only when a payload needs the whole frame.
+        };
+        // Unit variants always support prefix decoding. A layout payload may need an exact frame.
+        let exact_decoder = (!all_unit).then(|| quote! {
             impl<__WheelsLayout> ::wheels::layout::Decodable for #name
             where
                 #name: ::wheels::layout::__enum_decode::Tagged<
@@ -374,7 +418,8 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
                     ::core::result::Result::Ok(value)
                 }
             }
-        }
+        });
+        quote!(#tagged_decoder #exact_decoder)
     } else {
         quote! {
             impl ::wheels::layout::Decodable for #name {
@@ -387,7 +432,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             }
         }
     };
-    let len_check = (!tagged).then(|| {
+    let len_check = (!tagged && variants.len() > 1).then(|| {
         quote! {
             const _: () = check_variant_lengths(&[#(#lengths),*]);
         }
@@ -399,10 +444,32 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             impl ::wheels::layout::FixedSizeLayout for #name { const DATA_LEN: usize = #width; }
         }
     } else {
+        let bound = |lengths: &[TokenStream], minimum: bool| {
+            let len = if let [len] = lengths {
+                len.clone()
+            } else {
+                quote!(::wheels::layout::__variant_len_bound(&[#(#lengths),*], #minimum))
+            };
+            if tagged {
+                quote!((#len).saturating_add(1))
+            } else {
+                len
+            }
+        };
+        let min = if payloads.len() < variants.len() {
+            quote!(#header)
+        } else {
+            bound(&min_lens, true)
+        };
+        let max = if has_remainder {
+            quote!(usize::MAX)
+        } else {
+            bound(&max_lens, false)
+        };
         quote! {
             impl ::wheels::layout::LayoutBounds for #name {
-                const MIN_DATA_LEN: usize = ::wheels::layout::__variant_len_bound(&[#(#min_lens),*], true).saturating_add(#header);
-                const MAX_DATA_LEN: usize = ::wheels::layout::__variant_len_bound(&[#(#max_lens),*], false).saturating_add(#header);
+                const MIN_DATA_LEN: usize = #min;
+                const MAX_DATA_LEN: usize = #max;
                 const FIXED_DATA_LEN: ::core::option::Option<usize> = if Self::MIN_DATA_LEN == Self::MAX_DATA_LEN {
                     ::core::option::Option::Some(Self::MIN_DATA_LEN)
                 } else { ::core::option::Option::None };
@@ -419,15 +486,15 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         #checks
         impl ::wheels::layout::EnumLayout for #name {}
         impl ::wheels::layout::Encodable for #name {
+            #[inline]
             fn encoded_len(&self) -> ::core::result::Result<usize, ::wheels::DataLayoutError> {
-                match self { #(#encoded_lens,)* }
+                #encoded_len
             }
             fn encode_to<'a>(
                 &self, out: &'a mut [u8],
             ) -> ::core::result::Result<&'a mut [u8], ::wheels::DataLayoutError> {
-                #[allow(unused_imports)]
-                use ::core::result::Result::Ok;
-                match self { #(#encoders,)* }
+                #split_tag
+                #encode
             }
         }
         #bounds
