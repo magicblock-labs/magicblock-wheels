@@ -21,6 +21,28 @@ pub(crate) enum BufferOffset {
 }
 
 impl BufferOffset {
+    pub(crate) fn parse(expr: &Expr) -> syn::Result<Self> {
+        match expr {
+            Expr::Path(path) if path.qself.is_none() && path.path.is_ident("any") => Ok(Self::Any),
+            Expr::Lit(ExprLit {
+                lit: Lit::Int(lit), ..
+            }) => {
+                let offset = lit.base10_parse::<usize>()?;
+                if offset > 7 {
+                    return Err(syn::Error::new_spanned(
+                        lit,
+                        "buffer_offset must be in the range 0..=7",
+                    ));
+                }
+                Ok(Self::Fixed(offset))
+            }
+            _ => Err(syn::Error::new_spanned(
+                expr,
+                "buffer_offset must be an integer in 0..=7 or `any`",
+            )),
+        }
+    }
+
     pub(crate) fn value(self) -> Option<usize> {
         match self {
             Self::Fixed(value) => Some(value),

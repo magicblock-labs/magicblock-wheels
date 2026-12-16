@@ -9,7 +9,7 @@
 /// #[variable_offset_layout(buffer_offset = any)]
 /// struct Index { value: u8 }
 ///
-/// #[enum_layout]
+/// #[enum_layout(buffer_offset = any)]
 /// enum Action {
 ///     Clear,
 ///     Read(Index),
@@ -30,7 +30,7 @@
 ///
 /// ```compile_fail
 /// use wheels::enum_layout;
-/// #[enum_layout]
+/// #[enum_layout(buffer_offset = any)]
 /// enum Action { #[tag = 7] Read }
 /// ```
 ///
@@ -42,7 +42,7 @@
 /// use wheels::{enum_layout, variable_offset_layout};
 /// #[variable_offset_layout(buffer_offset = any)]
 /// struct Index { value: u8 }
-/// #[enum_layout(discriminator = len)]
+/// #[enum_layout(buffer_offset = any, discriminator = len)]
 /// enum Lookup { Source(Index), Destination(Index) }
 /// ```
 ///
@@ -53,7 +53,7 @@
 /// use wheels::{enum_layout, variable_offset_layout};
 /// #[variable_offset_layout(buffer_offset = any)]
 /// struct Index { value: Option<u8> }
-/// #[enum_layout(discriminator = len)]
+/// #[enum_layout(buffer_offset = any, discriminator = len)]
 /// enum Lookup { Empty, ByIndex(Index) }
 /// ```
 ///
@@ -65,7 +65,7 @@
 /// use wheels::{enum_layout, variable_offset_layout};
 /// #[variable_offset_layout(buffer_offset = any)]
 /// struct Index { value: u8 }
-/// #[enum_layout(discriminator = len)]
+/// #[enum_layout(buffer_offset = any, discriminator = len)]
 /// enum Lookup { Empty, ByIndex(Index) }
 /// #[variable_offset_layout(buffer_offset = any)]
 /// struct Command { lookup: Lookup, nonce: u8 }
@@ -77,15 +77,16 @@
 /// ```compile_fail,E0277
 /// # extern crate alloc;
 /// use wheels::{enum_layout, variable_offset_layout};
-/// #[enum_layout(discriminator = len)]
+/// #[enum_layout(buffer_offset = any, discriminator = len)]
 /// enum Close { Plain }
-/// #[enum_layout]
+/// #[enum_layout(buffer_offset = any)]
 /// enum Action { Idle, Close(Close) }
 /// #[variable_offset_layout(buffer_offset = any)]
 /// struct Command { action: Action, nonce: u8 }
 /// ```
 ///
-/// All variants must be decodable at the same enum start address.
+/// A tagged enum starting at offset 0 puts every payload at offset 1.
+/// The `Second` variant below requires offset 2.
 ///
 /// ```compile_fail,E0080
 /// # extern crate alloc;
@@ -94,34 +95,24 @@
 /// struct One { value: u8 }
 /// #[variable_offset_layout(buffer_offset = 2)]
 /// struct Two { value: u8 }
-/// #[enum_layout]
+/// #[enum_layout(buffer_offset = 0)]
 /// enum Action { First(One), Second(Two) }
+/// ```
+///
+/// An enum declared `any` requires every payload to accept `any`, including
+/// when the payload length selects the variant.
+///
+/// ```compile_fail,E0080
+/// # extern crate alloc;
+/// use wheels::{enum_layout, variable_offset_layout};
+/// #[variable_offset_layout(buffer_offset = 2)]
+/// struct Two { value: u8 }
+/// #[enum_layout(buffer_offset = any, discriminator = len)]
+/// enum Action { Read(Two) }
 /// ```
 pub trait EnumLayout:
     super::Encodable + super::Decodable + super::LayoutBounds + super::LayoutPlacement
 {
-}
-
-/// All variants share an enum start address. Work backwards from each child's
-/// placement, allowing one byte before it when the enum writes a tag.
-#[doc(hidden)]
-pub const fn enum_buffer_offset(children: &[Option<usize>], header: usize) -> Option<usize> {
-    let mut required = None;
-    let mut i = 0;
-    while i < children.len() {
-        if let Some(child) = children[i] {
-            let offset = (child + 8 - header) % 8;
-            if let Some(previous) = required {
-                assert!(
-                    previous == offset,
-                    "enum payloads require incompatible buffer offsets"
-                );
-            }
-            required = Some(offset);
-        }
-        i += 1;
-    }
-    required
 }
 
 #[doc(hidden)]

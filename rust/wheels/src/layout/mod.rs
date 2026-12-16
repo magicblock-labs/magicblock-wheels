@@ -8,7 +8,7 @@
 //!   offsets and reserved storage.
 //! - [`variable_offset_layout!`](crate::variable_offset_layout), for compact
 //!   encodings where later field offsets may depend on earlier field lengths.
-//! - [`#[enum_layout]`](crate::enum_layout), for choosing between payloads by wire tag or exact length.
+//! - [`enum_layout`](crate::enum_layout), for choosing between payloads by wire tag or exact length.
 //!
 //! ## Practical Guidelines
 //!
@@ -51,7 +51,8 @@
 //!     on the total encoded length. That is why it is not available with Vec fields
 //!     and why the macro rejects ambiguous option-size combinations.
 //!
-//! - Use [`#[enum_layout]`](crate::enum_layout) when the bytes represent **one of several variants**.
+//! - Use [`enum_layout`](crate::enum_layout) when the bytes represent **one of several variants**.
+//!   - Declare the enum's `buffer_offset`. Use `any` when every payload accepts any starting address.
 //!   - Use the default one-byte tag for new formats. Tags start at zero in declaration order. Append variants to preserve existing IDs.
 //!   - Use `discriminator = len` for formats where each variant already has a distinct fixed payload length.
 //!   - In a variable-offset struct, a self-delimiting enum can precede other fields. Mark a final
@@ -343,7 +344,7 @@ pub use enum_layout::EnumLayout;
 #[doc(hidden)]
 pub use enum_layout::{
     check_variant_lengths as __check_variant_lengths, decode as __enum_decode,
-    enum_buffer_offset as __enum_buffer_offset, variant_len_bound as __variant_len_bound,
+    variant_len_bound as __variant_len_bound,
 };
 
 mod extendable_vec;

@@ -9,6 +9,9 @@ use wheels::{
     variable_offset_layout, DataLayoutError,
 };
 
+#[repr(align(8))]
+struct Aligned<const N: usize>([u8; N]);
+
 #[variable_offset_layout(buffer_offset = any)]
 struct IndexedCloseArgs {
     escrow_index: u8,
@@ -26,7 +29,7 @@ struct IndexedStashCloseArgs {
     stash_bump: u8,
 }
 
-#[enum_layout(discriminator = len)]
+#[enum_layout(buffer_offset = any, discriminator = len)]
 enum AsyncShuttleCloseArgs {
     Plain,
     Indexed(IndexedCloseArgs),
@@ -113,7 +116,7 @@ struct CountedBytes {
     data: Vec<u8>,
 }
 
-#[enum_layout]
+#[enum_layout(buffer_offset = any)]
 enum Action {
     Clear,
     Write(CountedBytes),
@@ -179,12 +182,12 @@ fn tagged_payload_finds_the_next_field_and_preserves_the_suffix() {
     );
 }
 
-#[fixed_offset_layout(buffer_offset = any)]
+#[fixed_offset_layout(buffer_offset = 2)]
 struct Flag {
     mode: Option<u8>,
 }
 
-#[enum_layout(discriminator = len)]
+#[enum_layout(buffer_offset = 2, discriminator = len)]
 enum FlagRecord {
     Empty,
     Set(Flag),
@@ -195,18 +198,29 @@ fn length_selects_a_variant_before_validating_its_payload() {
     assert_eq!(Flag::DATA_LEN, 2);
     let record = FlagRecord::Set(Flag { mode: Some(6) });
     assert_eq!(record.encode().unwrap(), &[1, 6]);
-    let FlagRecordView::Set(flag) = FlagRecord::decode(&[1, 6]).unwrap() else {
+    assert_eq!(FlagRecord::BUFFER_OFFSET, Some(2));
+    let mut bytes = Aligned([0, 0, 1, 6]);
+    let FlagRecordView::Set(flag) = FlagRecord::decode(&bytes.0[2..]).unwrap() else {
         panic!()
     };
     assert_eq!(flag.mode(), Some(6));
     assert_eq!(FlagRecord::Empty.encode().unwrap(), &[]);
+    assert!(matches!(
+        FlagRecord::decode(&bytes.0[2..2]),
+        Ok(FlagRecordView::Empty)
+    ));
     assert_eq!(
-        FlagRecord::decode(&[2, 6]).unwrap_err(),
+        FlagRecord::decode(&bytes.0[1..1]).unwrap_err(),
+        DataLayoutError::InvalidBufferOffset
+    );
+    bytes.0[2] = 2;
+    assert_eq!(
+        FlagRecord::decode(&bytes.0[2..]).unwrap_err(),
         DataLayoutError::InvalidOptionTag
     );
 }
 
-#[enum_layout(discriminator = tag)]
+#[enum_layout(buffer_offset = any, discriminator = tag)]
 enum Framed {
     Idle,
     Close(AsyncShuttleCloseArgs),
@@ -248,11 +262,11 @@ fn a_tagged_variant_can_use_its_exact_frame() {
 
 #[test]
 fn nested_tagged_enums_inherit_their_payload_boundaries() {
-    #[enum_layout]
+    #[enum_layout(buffer_offset = any)]
     enum BatchAction {
         Run(Action),
     }
-    #[enum_layout]
+    #[enum_layout(buffer_offset = any)]
     enum BatchClose {
         Run(Framed),
     }
@@ -281,7 +295,7 @@ fn nested_tagged_enums_inherit_their_payload_boundaries() {
     );
 }
 
-#[enum_layout]
+#[enum_layout(buffer_offset = 0)]
 enum Switch {
     On,
     Off,
@@ -292,14 +306,45 @@ fn unit_variants_use_one_byte() {
     assert_eq!(Switch::DATA_LEN, 1);
     assert_eq!(Switch::FIXED_DATA_LEN, Some(1));
     assert_eq!(Switch::On.encode().unwrap(), &[0]);
-    assert!(matches!(
-        Switch::decode(&Switch::Off.encode().unwrap()),
-        Ok(SwitchView::Off)
-    ));
+    assert_eq!(Switch::BUFFER_OFFSET, Some(0));
+    let bytes = Aligned([1, 1]);
+    assert_eq!(Switch::Off.encode().unwrap(), &[1]);
+    assert_eq!(
+        Switch::decode(&bytes.0[1..]).unwrap_err(),
+        DataLayoutError::InvalidBufferOffset
+    );
+    assert!(matches!(Switch::decode(&bytes.0[..1]), Ok(SwitchView::Off)));
     assert_eq!(
         Switch::On.encode_to(&mut []).unwrap_err(),
         DataLayoutError::OutputBufferTooSmall
     );
+}
+
+#[enum_layout(discriminator = tag, buffer_offset = 7)]
+enum Request {
+    Switch(Switch),
+    Indexed(IndexedCloseArgs),
+}
+
+#[test]
+fn tag_at_offset_seven_places_its_payload_at_zero() {
+    assert_eq!(Request::BUFFER_OFFSET, Some(7));
+    let mut bytes = Aligned([0; 9]);
+    Request::Switch(Switch::On)
+        .encode_to(&mut bytes.0[7..])
+        .unwrap();
+    assert!(matches!(
+        Request::decode(&bytes.0[7..]),
+        Ok(RequestView::Switch(SwitchView::On))
+    ));
+
+    Request::Indexed(IndexedCloseArgs { escrow_index: 5 })
+        .encode_to(&mut bytes.0[7..])
+        .unwrap();
+    let RequestView::Indexed(args) = Request::decode(&bytes.0[7..]).unwrap() else {
+        panic!("expected Indexed")
+    };
+    assert_eq!(args.escrow_index(), 5);
 }
 
 #[variable_offset_layout(buffer_offset = 2)]
@@ -307,7 +352,7 @@ struct AtTwo {
     value: u8,
 }
 
-#[enum_layout]
+#[enum_layout(buffer_offset = 1)]
 enum Positioned {
     Value(AtTwo),
 }
@@ -320,8 +365,6 @@ struct AlignedCommand {
 
 #[test]
 fn child_placement_accounts_for_the_tag() {
-    #[repr(align(8))]
-    struct Aligned([u8; 4]);
     assert_eq!(Positioned::BUFFER_OFFSET, Some(1));
     let bytes = Aligned([0, 0, 42, 0]);
     let view = AlignedCommand::decode(&bytes.0[..3]).unwrap();

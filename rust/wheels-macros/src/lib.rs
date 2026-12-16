@@ -323,7 +323,7 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     `false` and any non-zero byte decodes as `true`.
 ///   - `Vec<bool>` is intentionally not supported by `variable_offset_layout`
 ///     because its current view API exposes borrowed slices for `Vec` fields.
-///   - A field such as `action: Action` can hold an `#[enum_layout]` enum. Use a
+///   - A field such as `action: Action` can hold an enum declared with `enum_layout`. Use a
 ///     self-delimiting enum if other fields follow. A final `#[remainder] action: Action`
 ///     supplies an exact frame, including for `discriminator = len`. Direct enum fields
 ///     require the parent to use the default tagged option encoding.
@@ -427,8 +427,8 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
 ///
 /// | Declaration | Bytes | How to choose |
 /// |---|---|---|
-/// | `#[enum_layout]` or `#[enum_layout(discriminator = tag)]` | `[tag][payload]` | Use for new formats. Variants receive tags in declaration order, starting at `0`. Two variants may wrap the same layout. |
-/// | `#[enum_layout(discriminator = len)]` | `[payload]` | Use when the caller supplies an exact frame and each variant has a distinct fixed encoded length. A unit variant occupies zero bytes. |
+/// | `#[enum_layout(buffer_offset = any)]` or `#[enum_layout(buffer_offset = any, discriminator = tag)]` | `[tag][payload]` | Use for new formats. Variants receive tags in declaration order, starting at `0`. Two variants may wrap the same layout. |
+/// | `#[enum_layout(buffer_offset = any, discriminator = len)]` | `[payload]` | Use when the caller supplies an exact frame and each variant has a distinct fixed encoded length. A unit variant occupies zero bytes. |
 ///
 /// A variant can be a unit or wrap one Wheels layout. Matching the generated
 /// view gives access to the child view, including its original payload bytes.
@@ -437,15 +437,25 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
 ///
 /// A tagged enum implements `PrefixDecodable` when every child can supply its
 /// own boundary. A variant wrapping an exact-only layout uses the rest of the
-/// enum's exact frame automatically. Payloads with numeric buffer offsets must agree
-/// on the start of the enum, accounting for the tag byte.
+/// enum's exact frame automatically.
+///
+/// `buffer_offset` is required. It describes the **start of the enum** relative to
+/// an eight-byte boundary. The macro checks each payload at compile time.
+///
+/// | Enum placement | Allowed payload placement |
+/// |---|---|
+/// | `buffer_offset = any`, either discriminator | `any` |
+/// | `buffer_offset = N`, tagged | `any` or `(N + 1) % 8` because the tag occupies one byte |
+/// | `buffer_offset = N`, length-discriminated | `any` or `N` because the payload starts at the enum address |
+///
+/// A numeric `N` must be in `0..=7`. Decoding checks the input address even for a unit variant.
 ///
 /// In a variable-offset struct, a self-delimiting enum field can appear before
 /// another field. Use `#[remainder]` on a final enum field that needs exact
 /// framing. Direct enum fields in fixed-offset structs are unsupported.
 ///
 /// ```ignore
-/// #[enum_layout]
+/// #[enum_layout(buffer_offset = any)]
 /// enum Action {
 ///     Stop,
 ///     Move(MoveArgs),

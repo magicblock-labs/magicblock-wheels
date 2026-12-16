@@ -1,6 +1,10 @@
-use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
-use syn::{Expr, Fields, Ident, ItemEnum, Type};
+use crate::common::BufferOffset;
+use proc_macro2::{Span, TokenStream};
+use quote::{format_ident, quote, quote_spanned};
+use syn::{
+    parse::Parser, punctuated::Punctuated, Expr, Fields, Ident, ItemEnum, MetaNameValue, Token,
+    Type,
+};
 
 /// A tag selects a variant before the payload is read. A length selects it
 /// only after the caller supplies the complete payload.
@@ -13,27 +17,44 @@ enum Discriminator {
     Len,
 }
 
-impl Discriminator {
-    fn parse(attr: TokenStream) -> syn::Result<Self> {
-        if attr.is_empty() {
-            return Ok(Self::Tag);
-        }
-        let value: syn::MetaNameValue = syn::parse2(attr)?;
-        if value.path.is_ident("discriminator") {
-            if let Expr::Path(mode) = &value.value {
-                if mode.path.is_ident("len") {
-                    return Ok(Self::Len);
-                }
-                if mode.path.is_ident("tag") {
-                    return Ok(Self::Tag);
-                }
+fn parse_args(attr: TokenStream) -> syn::Result<(BufferOffset, Discriminator)> {
+    let args = Punctuated::<MetaNameValue, Token![,]>::parse_terminated.parse2(attr)?;
+    let mut buffer_offset = None;
+    let mut discriminator = None;
+    for arg in args {
+        if arg.path.is_ident("buffer_offset") {
+            if buffer_offset.is_some() {
+                return Err(syn::Error::new_spanned(arg, "duplicate buffer_offset"));
             }
+            buffer_offset = Some(BufferOffset::parse(&arg.value)?);
+        } else if arg.path.is_ident("discriminator") {
+            if discriminator.is_some() {
+                return Err(syn::Error::new_spanned(arg, "duplicate discriminator"));
+            }
+            discriminator = Some(match &arg.value {
+                Expr::Path(mode) if mode.path.is_ident("tag") => Discriminator::Tag,
+                Expr::Path(mode) if mode.path.is_ident("len") => Discriminator::Len,
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        arg,
+                        "expected discriminator = tag or discriminator = len",
+                    ))
+                }
+            });
+        } else {
+            return Err(syn::Error::new_spanned(
+                arg.path,
+                "expected buffer_offset or discriminator",
+            ));
         }
-        Err(syn::Error::new_spanned(
-            value,
-            "expected discriminator = tag or discriminator = len",
-        ))
     }
+    let buffer_offset = buffer_offset.ok_or_else(|| {
+        syn::Error::new(
+            Span::call_site(),
+            "enum_layout requires `buffer_offset = 0..=7` or `buffer_offset = any`",
+        )
+    })?;
+    Ok((buffer_offset, discriminator.unwrap_or(Discriminator::Tag)))
 }
 
 /// One wire variant and the layout whose bytes follow its discriminator.
@@ -110,7 +131,7 @@ impl<'a> Variant<'a> {
 
 /// Generates the owned encoder and the matching enum of borrowed payload views.
 pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStream> {
-    let discriminator = Discriminator::parse(attr)?;
+    let (buffer_offset, discriminator) = parse_args(attr)?;
     if !input.generics.params.is_empty() || input.generics.where_clause.is_some() {
         return Err(syn::Error::new_spanned(
             &input.generics,
@@ -149,6 +170,33 @@ pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStr
     let header = usize::from(tagged);
     let payloads: Vec<_> = variants.iter().filter_map(|v| v.payload).collect();
     let lifetime = (!payloads.is_empty()).then(|| quote!(<'a>));
+
+    let layout_placement = buffer_offset.layout_placement_impl(name);
+    let (allowed_offset, requirement) = match buffer_offset {
+        BufferOffset::Any => (
+            quote!(::core::option::Option::None),
+            "`buffer_offset = any`".to_owned(),
+        ),
+        BufferOffset::Fixed(start) => {
+            let offset = (start + header) % 8;
+            (
+                quote!(::core::option::Option::None | ::core::option::Option::Some(#offset)),
+                format!("`buffer_offset = any` or `buffer_offset = {offset}`"),
+            )
+        }
+    };
+    let placement_checks = variants.iter().filter_map(|variant| {
+        let ty = variant.payload?;
+        let id = variant.name;
+        let doc = format!("Variant `{id}`");
+        let message = format!("variant `{name}::{id}` requires a payload with {requirement}");
+        Some(quote_spanned! {id.span()=>
+            #[doc = #doc]
+            const _: () = assert!(::core::matches!(
+                <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET, #allowed_offset
+            ), #message);
+        })
+    });
 
     let mut view_variants = Vec::new();
     let mut encoded_lens = Vec::new();
@@ -218,13 +266,13 @@ pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStr
             match bytes.len() { #(#decoders,)* _ => Err(::wheels::DataLayoutError::InvalidDataLength) }
         }
     };
-    let check_offset = quote! {
-        if let ::core::option::Option::Some(offset) = <Self as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET {
-            if bytes.as_ptr() as usize % 8 != offset {
-                return Err(::wheels::DataLayoutError::InvalidBufferOffset);
-            }
+    let check_offset = buffer_offset.value().map(|offset| {
+        quote! {
+                if bytes.as_ptr() as usize % 8 != #offset {
+                    return Err(::wheels::DataLayoutError::InvalidBufferOffset);
+                }
         }
-    };
+    });
     let decoder = if tagged {
         quote! {
             impl ::wheels::layout::__enum_decode::Tagged for #name {
@@ -277,7 +325,7 @@ pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStr
     };
     let len_check = (!tagged).then(|| {
         quote! {
-            ::wheels::layout::__check_variant_lengths(&[#(#lengths),*]);
+            const _: () = ::wheels::layout::__check_variant_lengths(&[#(#lengths),*]);
         }
     });
     let bounds = if payloads.is_empty() || (!tagged && variants.len() == 1) {
@@ -303,15 +351,9 @@ pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStr
         #[derive(::core::fmt::Debug)]
         #vis enum #view #lifetime { #(#view_variants,)* }
 
-        impl ::wheels::layout::LayoutPlacement for #name {
-            const BUFFER_OFFSET: ::core::option::Option<usize> = ::wheels::layout::__enum_buffer_offset(
-                &[#(<#payloads as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET),*], #header
-            );
-        }
-        const _: () = {
-            let _ = <#name as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET;
-            #len_check
-        };
+        #layout_placement
+        #(#placement_checks)*
+        #len_check
         impl ::wheels::layout::EnumLayout for #name {}
         impl ::wheels::layout::Encodable for #name {
             fn encoded_len(&self) -> ::core::result::Result<usize, ::wheels::DataLayoutError> {
@@ -335,6 +377,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enum_requires_a_valid_buffer_offset() {
+        for (attrs, expected) in [
+            (quote!(), "enum_layout requires"),
+            (quote!(discriminator = len), "enum_layout requires"),
+            (
+                quote!(buffer_offset = 8),
+                "buffer_offset must be in the range 0..=7",
+            ),
+            (
+                quote!(buffer_offset = unknown),
+                "buffer_offset must be an integer",
+            ),
+            (
+                quote!(buffer_offset = any, buffer_offset = 1),
+                "duplicate buffer_offset",
+            ),
+            (
+                quote!(
+                    buffer_offset = any,
+                    discriminator = len,
+                    discriminator = tag
+                ),
+                "duplicate discriminator",
+            ),
+        ] {
+            let input = syn::parse_quote!(
+                enum Action {
+                    Clear,
+                }
+            );
+            let error = expand(attrs, input).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
     fn one_byte_tags_allow_256_variants() {
         let mut input: ItemEnum = syn::parse_quote!(
             enum Action {}
@@ -343,10 +421,10 @@ mod tests {
             let name = format_ident!("V{i}");
             input.variants.push(syn::parse_quote!(#name));
         }
-        expand(TokenStream::new(), input.clone()).unwrap();
+        expand(quote!(buffer_offset = any), input.clone()).unwrap();
 
         input.variants.push(syn::parse_quote!(OneTooMany));
-        let err = expand(TokenStream::new(), input).unwrap_err();
+        let err = expand(quote!(buffer_offset = any), input).unwrap_err();
         assert_eq!(
             err.to_string(),
             "a one-byte tag supports at most 256 variants"

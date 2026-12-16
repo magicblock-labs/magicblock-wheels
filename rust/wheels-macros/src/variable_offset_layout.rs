@@ -2110,45 +2110,7 @@ fn parse_args(attr: &str) -> syn::Result<LayoutArgs> {
                 }
             }
             Meta::NameValue(meta) if meta.path.is_ident("buffer_offset") => {
-                match meta.value {
-                    Expr::Lit(ExprLit {
-                        lit: Lit::Int(lit_int),
-                        ..
-                    }) => {
-                        let value: usize = lit_int.base10_parse()?;
-                        if value <= 7 {
-                            buffer_offset = Some(BufferOffset::Fixed(value));
-                        } else {
-                            return Err(syn::Error::new_spanned(
-                                lit_int,
-                                "buffer_offset must be in the range 0..=7",
-                            ));
-                        }
-                    }
-                    Expr::Path(value) => {
-                        let Some(ident) = value.path.get_ident() else {
-                            return Err(syn::Error::new_spanned(
-                                value,
-                                "buffer_offset must be an integer in 0..=7 or `any`",
-                            ));
-                        };
-
-                        if ident == "any" {
-                            buffer_offset = Some(BufferOffset::Any);
-                        } else {
-                            return Err(syn::Error::new_spanned(
-                                ident,
-                                "buffer_offset must be an integer in 0..=7 or `any`",
-                            ));
-                        }
-                    }
-                    other => {
-                        return Err(syn::Error::new_spanned(
-                            other,
-                            "buffer_offset must be an integer in 0..=7 or `any`",
-                        ));
-                    }
-                }
+                buffer_offset = Some(BufferOffset::parse(&meta.value)?);
             }
             _ => {
                 return Err(syn::Error::new_spanned(
