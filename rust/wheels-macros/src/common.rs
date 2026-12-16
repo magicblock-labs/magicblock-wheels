@@ -1,4 +1,4 @@
-use proc_macro2::Span;
+use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::{Attribute, Expr, ExprLit, GenericArgument, Lit, LitInt, PathArguments, Type, TypePath};
 
@@ -21,6 +21,28 @@ pub(crate) enum BufferOffset {
 }
 
 impl BufferOffset {
+    pub(crate) fn parse(expr: &Expr) -> syn::Result<Self> {
+        match expr {
+            Expr::Path(path) if path.qself.is_none() && path.path.is_ident("any") => Ok(Self::Any),
+            Expr::Lit(ExprLit {
+                lit: Lit::Int(lit), ..
+            }) => {
+                let offset = lit.base10_parse::<usize>()?;
+                if offset > 7 {
+                    return Err(syn::Error::new_spanned(
+                        lit,
+                        "buffer_offset must be in the range 0..=7",
+                    ));
+                }
+                Ok(Self::Fixed(offset))
+            }
+            _ => Err(syn::Error::new_spanned(
+                expr,
+                "buffer_offset must be an integer in 0..=7 or `any`",
+            )),
+        }
+    }
+
     pub(crate) fn value(self) -> Option<usize> {
         match self {
             Self::Fixed(value) => Some(value),
@@ -30,17 +52,28 @@ impl BufferOffset {
 
     pub(crate) fn layout_placement_impl(self, ty: &syn::Ident) -> proc_macro2::TokenStream {
         let offset = match self {
-            Self::Fixed(value) => quote!(Some(#value)),
-            Self::Any => quote!(None),
+            Self::Fixed(value) => quote!(::core::option::Option::Some(#value)),
+            Self::Any => quote!(::core::option::Option::None),
         };
         quote! {
             impl ::wheels::layout::LayoutPlacement for #ty {
-                const BUFFER_OFFSET: ::core::option::Option<usize> = {
-                    use ::core::option::Option::*;
-                    #offset
-                };
+                const BUFFER_OFFSET: ::core::option::Option<usize> = #offset;
             }
         }
+    }
+}
+
+/// An anonymous block shares the imports while keeping function-local payload types in scope.
+pub(crate) fn comptime_checks(checks: TokenStream) -> TokenStream {
+    if checks.is_empty() {
+        return checks;
+    }
+    quote! {
+        const _: () = {
+            #[allow(unused_imports)]
+            use ::wheels::layout::__comptime_checks::*;
+            #checks
+        };
     }
 }
 
@@ -52,10 +85,7 @@ pub(crate) fn any_child_placement_assertion(
     let message = format!("field `{field}` requires a child with `buffer_offset = any` because the parent can start anywhere");
     quote! {
         #[doc = #doc]
-        const _: () = assert!(
-            <#child as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET.is_none(),
-            #message
-        );
+        const _: () = assert!(accepts_offset::<#child>(::core::option::Option::None), #message);
     }
 }
 

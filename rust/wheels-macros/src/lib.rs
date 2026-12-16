@@ -2,6 +2,7 @@ use proc_macro::TokenStream;
 use syn::{parse_macro_input, ItemStruct};
 
 mod common;
+mod enum_layout;
 mod fixed_offset_layout;
 mod variable_offset_layout;
 
@@ -322,6 +323,10 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     `false` and any non-zero byte decodes as `true`.
 ///   - `Vec<bool>` is intentionally not supported by `variable_offset_layout`
 ///     because its current view API exposes borrowed slices for `Vec` fields.
+///   - A field such as `action: Action` can hold an enum declared with `enum_layout`. Use a
+///     self-delimiting enum if other fields follow. A final `#[remainder] action: Action`
+///     supplies an exact frame, including for `discriminator = len`. Direct enum fields
+///     require the parent to use the default tagged option encoding.
 ///   - Plain `Pubkey`/`Address` and `Option<Pubkey>`/`Option<Address>` are supported.
 ///     `Pubkey` is encoded as 32 raw bytes and views return borrowed keys.
 ///   - `Vec<Pubkey>`/`Vec<Address>` is supported and views return borrowed key
@@ -416,4 +421,67 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
+}
+
+/// Declares an enum wire format and generates its encoder and decoder.
+///
+/// | Declaration | Bytes | How to choose |
+/// |---|---|---|
+/// | `#[enum_layout(buffer_offset = any)]` or `#[enum_layout(buffer_offset = any, discriminator = tag)]` | `[tag][payload]` | Use for new formats. Variants receive tags in declaration order, starting at `0`. Two variants may wrap the same layout. |
+/// | `#[enum_layout(buffer_offset = any, discriminator = len)]` | `[payload]` | Use when the caller supplies an exact frame and each variant has a distinct fixed encoded length. A unit variant occupies zero bytes. |
+///
+/// An enum with only unit variants decodes to itself. For example, decoding
+/// `Switch { On, Off }` returns a `Switch` you can pass directly to your code.
+/// Adding the first payload variant changes the decoded type to `SwitchView<'a>`.
+/// If the enum is marked `#[non_exhaustive]`, its generated view carries the same
+/// attribute, so downstream crates must include a catch-all arm when matching it.
+///
+/// A variant can wrap one Wheels layout. Matching the generated view gives
+/// access to its decoded payload. Generated views derive `Debug`, so a unit-only
+/// enum used as a variant payload must implement `Debug` too.
+/// A tagged enum can also declare `#[remainder] Data(Vec<u8>)` directly on a
+/// variant. Its wire format is `[tag][bytes]`, with no count. Matching
+/// `NameView::Data(bytes)` yields an `&[u8]` borrowed from the exact frame.
+/// An empty vector occupies just the tag byte.
+///
+/// A tagged enum can have up to 256 variants. Append new variants to preserve
+/// previously assigned tags. Inserting or reordering variants can change their tags.
+///
+/// A tagged enum implements `PrefixDecodable` when every child can supply its
+/// own boundary. A variant wrapping an exact-only layout uses the rest of the
+/// enum's exact frame automatically.
+///
+/// `buffer_offset` is required. It describes the **start of the enum** relative to
+/// an eight-byte boundary. The macro checks each payload at compile time.
+///
+/// | Enum placement | Allowed payload placement |
+/// |---|---|
+/// | `buffer_offset = any`, either discriminator | `any` |
+/// | `buffer_offset = N`, tagged | `any` or `(N + 1) % 8` because the tag occupies one byte |
+/// | `buffer_offset = N`, length-discriminated | `any` or `N` because the payload starts at the enum address |
+///
+/// A numeric `N` must be in `0..=7`. Decoding checks the input address even for a unit variant.
+///
+/// In a variable-offset struct, a self-delimiting enum field can appear before
+/// another field. Use `#[remainder]` on a final enum field that needs exact
+/// framing. Direct enum fields in fixed-offset structs are unsupported.
+///
+/// ```ignore
+/// #[enum_layout(buffer_offset = any)]
+/// enum Action {
+///     Stop,
+///     Move(MoveArgs),
+/// }
+/// let (action, next) = Action::decode_prefix(&[1, 42, 9])?;
+/// if let ActionView::Move(args) = action {
+///     assert_eq!(args.bytes(), &[42]);
+/// }
+/// assert_eq!(next, &[9]);
+/// ```
+#[proc_macro_attribute]
+pub fn enum_layout(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as syn::ItemEnum);
+    enum_layout::expand(attr.into(), input)
+        .unwrap_or_else(|err| err.to_compile_error())
+        .into()
 }

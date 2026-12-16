@@ -2,12 +2,13 @@
 //!
 //! # Choosing a Layout Macro
 //!
-//! Wheels provides two layout macros:
+//! Wheels provides macros for struct and enum layouts:
 //!
 //! - [`fixed_offset_layout!`](crate::fixed_offset_layout), for stable field
 //!   offsets and reserved storage.
 //! - [`variable_offset_layout!`](crate::variable_offset_layout), for compact
 //!   encodings where later field offsets may depend on earlier field lengths.
+//! - [`enum_layout`](crate::enum_layout), for choosing between payloads by wire tag or exact length.
 //!
 //! ## Practical Guidelines
 //!
@@ -49,6 +50,13 @@
 //!     with older compact encodings. Because it omits option tags, decoding depends
 //!     on the total encoded length. That is why it is not available with Vec fields
 //!     and why the macro rejects ambiguous option-size combinations.
+//!
+//! - Use [`enum_layout`](crate::enum_layout) when the bytes represent **one of several variants**.
+//!   - Declare the enum's `buffer_offset`. Use `any` when every payload accepts any starting address.
+//!   - Use the default one-byte tag for new formats. Tags start at zero in declaration order. Append variants to preserve existing IDs.
+//!   - Use `discriminator = len` for formats where each variant already has a distinct fixed payload length.
+//!   - In a variable-offset struct, a self-delimiting enum can precede other fields. Mark a final
+//!     exact-length enum field `#[remainder]` so the parent supplies its boundary.
 //!
 //! ## Using layout views
 //!
@@ -331,6 +339,20 @@ use crate::DataLayoutError;
 // would make those bounds overflow instead of being useful API.
 pub(super) const MAX_SUPPORTED_VEC_LEN: usize = u32::MAX as usize;
 
+mod enum_layout;
+pub use enum_layout::EnumLayout;
+#[doc(hidden)]
+pub use enum_layout::{
+    check_variant_lengths as __check_variant_lengths, decode as __enum_decode,
+    variant_len_bound as __variant_len_bound,
+};
+
+/// Functions used by the layout macros in their compile-time assertions.
+#[doc(hidden)]
+pub mod __comptime_checks {
+    pub use super::{accepts_offset, enum_layout::check_variant_lengths};
+}
+
 mod extendable_vec;
 mod fixed_capacity_vec;
 mod fixed_slice;
@@ -420,6 +442,16 @@ pub trait LayoutPlacement {
     const BUFFER_OFFSET: Option<usize>;
 }
 
+/// Returns whether `T` can start at the given byte offset from an eight-byte boundary.
+/// Pass `None` when the parent can place the child at any offset.
+pub const fn accepts_offset<T: LayoutPlacement>(offset: Option<usize>) -> bool {
+    match (T::BUFFER_OFFSET, offset) {
+        (None, _) => true,
+        (Some(required), Some(actual)) => required == actual % 8,
+        (Some(_), None) => false,
+    }
+}
+
 /// A layout with one encoded width. A `#[remainder] Option<T>` child needs a
 /// positive `DATA_LEN` so its bytes distinguish `Some` from `None`.
 ///
@@ -467,7 +499,12 @@ pub trait LayoutBounds {
     const MAX_DATA_LEN: usize;
 
     /// The encoded width in bytes when every value has the same width.
-    const FIXED_DATA_LEN: Option<usize> = None;
+    /// Equal minimum and maximum lengths establish that width at compile time.
+    const FIXED_DATA_LEN: Option<usize> = if Self::MIN_DATA_LEN == Self::MAX_DATA_LEN {
+        Some(Self::MIN_DATA_LEN)
+    } else {
+        None
+    };
 }
 
 impl<T> LayoutBounds for T
@@ -476,7 +513,6 @@ where
 {
     const MIN_DATA_LEN: usize = T::DATA_LEN;
     const MAX_DATA_LEN: usize = T::DATA_LEN;
-    const FIXED_DATA_LEN: Option<usize> = Some(T::DATA_LEN);
 }
 
 pub trait Encodable {

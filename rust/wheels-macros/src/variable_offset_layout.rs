@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::{
-    any_child_placement_assertion, ensure_allow_dead_code, impl_where_clause, is_bool, is_string,
-    option_inner, parse_value_kind, strip_field_attr, usize_lit, vec_inner, AccessMode,
-    BufferOffset, FixedValueKind, MAX_SUPPORTED_VEC_LEN,
+    any_child_placement_assertion, comptime_checks, ensure_allow_dead_code, impl_where_clause,
+    is_bool, is_string, option_inner, parse_value_kind, strip_field_attr, usize_lit, vec_inner,
+    AccessMode, BufferOffset, FixedValueKind, MAX_SUPPORTED_VEC_LEN,
 };
 use proc_macro2::Span;
 use quote::{format_ident, quote};
@@ -89,7 +89,8 @@ pub(crate) fn expand_variable_offset_layout(
                 max_datalen_expr = slot_max_len_expr;
             } else {
                 min_datalen_expr = quote!(#min_datalen_expr + #slot_min_len_expr);
-                max_datalen_expr = quote!(#max_datalen_expr + #slot_max_len_expr);
+                max_datalen_expr =
+                    quote!(usize::saturating_add(#max_datalen_expr, #slot_max_len_expr));
             }
         };
 
@@ -118,18 +119,23 @@ pub(crate) fn expand_variable_offset_layout(
     };
     let has_remainder_vec = remainder_child.is_some()
         || matches!(field_layouts.last(), Some(FieldLayout::RemainderVec { .. }));
-    let has_remainder_option = matches!(
-        field_layouts.last(),
-        Some(
-            FieldLayout::Value {
-                optional: OptionalKind::Remainder,
-                ..
-            } | FieldLayout::FixedLayoutOption { tagged: false, .. }
-        )
-    );
+    let has_remainder_field = has_remainder_vec
+        || matches!(
+            field_layouts.last(),
+            Some(
+                FieldLayout::Value {
+                    optional: OptionalKind::Remainder,
+                    ..
+                } | FieldLayout::FixedLayoutOption { tagged: false, .. }
+                    | FieldLayout::Enum {
+                        remainder: true,
+                        ..
+                    }
+            )
+        );
 
     validate_struct_options(struct_name, &fields.named, &field_layouts, &args)?;
-    validate_borrowed_field_alignment(struct_name, &fields.named, &field_layouts, &args)?;
+    validate_borrowed_field_alignment(&fields.named, &field_layouts, &args, &mut schema_checks)?;
 
     for (index, (field, field_layout)) in fields
         .named
@@ -161,6 +167,7 @@ pub(crate) fn expand_variable_offset_layout(
         if args.buffer_offset == BufferOffset::Any {
             match field_layout {
                 FieldLayout::FixedLayoutOption { ty, .. }
+                | FieldLayout::Enum { ty, .. }
                 | FieldLayout::RemainderLayoutVec { ty }
                 | FieldLayout::Vec {
                     elem:
@@ -172,7 +179,9 @@ pub(crate) fn expand_variable_offset_layout(
             }
         } else if let (
             BufferOffset::Fixed(base),
-            FieldLayout::FixedLayoutOption { ty, .. } | FieldLayout::RemainderLayoutVec { ty },
+            FieldLayout::FixedLayoutOption { ty, .. }
+            | FieldLayout::Enum { ty, .. }
+            | FieldLayout::RemainderLayoutVec { ty },
         ) = (args.buffer_offset, field_layout)
         {
             // Count the headers before the child with all earlier payloads empty.
@@ -188,7 +197,7 @@ pub(crate) fn expand_variable_offset_layout(
                     quote! {
                         // Every entry must start at the same required offset as the first.
                         assert!(matches!(<#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN,
-                            Some(width) if width.is_multiple_of(8)), #message);
+                            ::core::option::Option::Some(width) if width.is_multiple_of(8)), #message);
                     }
                 });
             let mut preceding_payloads = Vec::new();
@@ -209,16 +218,15 @@ pub(crate) fn expand_variable_offset_layout(
                     _ => other_fields.push(field),
                 }
             }
-            let field_starts = possible_start_residues(other_fields, 8);
+            let (field_starts, enums) = possible_start_residues(other_fields, 8);
             let child_offsets = field_starts
                 .iter()
-                .map(|start| (base + start + header_bytes) % 8);
+                .map(|start| offset_after_enums(base + start + header_bytes, &enums, 8));
             let doc = format!("Field `{field_ident}`");
             schema_checks.push(quote! {
                 #[doc = #doc]
                 const _: () = {
-                    use ::core::option::Option::Some;
-                    if let Some(required) = <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET {
+                    if let ::core::option::Option::Some(required) = <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET {
                         #stride_check
                         assert!(#(required == #child_offsets)&&*, #message);
                         #(assert!(
@@ -357,7 +365,7 @@ pub(crate) fn expand_variable_offset_layout(
                 }
             }
         }
-    } else if has_remainder_vec || has_remainder_option {
+    } else if has_remainder_field {
         let remainder_count = remainder_child.map(|ty| quote! {
             remainder_count: ::wheels::layout::VariableLayoutSlice::<#ty>::count_remainder(&bytes[_prefix_len..])?,
         });
@@ -412,10 +420,11 @@ pub(crate) fn expand_variable_offset_layout(
         },
     };
 
+    let checks = comptime_checks(quote!(#(#schema_checks)*));
     Ok(quote! {
         #emitted_input
         #layout_placement
-        #(#schema_checks)*
+        #checks
 
         impl #struct_name {
             const __MIN_DATA_LEN: usize = #min_datalen_expr;
@@ -566,6 +575,10 @@ enum FieldLayout {
         optional: OptionalKind,
     },
 
+    /// A directly embedded enum, such as `action: Action`. A final
+    /// `#[remainder]` field uses exact decoding to select its variant.
+    Enum { ty: Type, remainder: bool },
+
     /// An option containing a fixed-size child layout. In the tagged form,
     /// `Some` stores the child immediately after the tag. A final `#[remainder]`
     /// option omits the tag.
@@ -685,6 +698,16 @@ impl FieldLayout {
                     }
                 }
             }
+            Self::Enum { ty, .. } => Err((
+                (
+                    quote!(<#ty as ::wheels::layout::LayoutBounds>::MIN_DATA_LEN),
+                    None,
+                ),
+                (
+                    quote!(<#ty as ::wheels::layout::LayoutBounds>::MAX_DATA_LEN),
+                    None,
+                ),
+            )),
             Self::FixedLayoutOption { ty, tagged } => {
                 let header = usize::from(*tagged);
                 let width = quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN);
@@ -728,6 +751,10 @@ impl FieldLayout {
                     },
                 }
             }
+            Self::Enum { .. } => quote! {
+                len = len.checked_add(::wheels::layout::Encodable::encoded_len(&self.#field_ident)?)
+                    .ok_or(::wheels::DataLayoutError::LengthExceedsCapacity)?;
+            },
             Self::FixedLayoutOption { ty, tagged } => {
                 let header = usize::from(*tagged);
                 quote! {
@@ -816,7 +843,7 @@ impl FieldLayout {
                     && value.align() > 1
                 {
                     quote! {
-                        if data_offset % #value_align != 0 {
+                        if !bytes.as_ptr().wrapping_add(data_offset).addr().is_multiple_of(#value_align) {
                             ::pinocchio_log::log!(
                                 "Invalid alignment for field {}: payload starts at offset {}, expected {}-byte alignment",
                                 #field_name,
@@ -910,6 +937,24 @@ impl FieldLayout {
                     }
                 }
             }
+            Self::Enum {
+                ty,
+                remainder: true,
+            } => quote! {
+                <#ty as ::wheels::layout::Decodable>::decode(&bytes[offset..])?;
+                offset = bytes.len();
+            },
+            Self::Enum {
+                ty,
+                remainder: false,
+            } => quote! {
+                let payload = &bytes[offset..];
+                let (_, remaining) = <#ty as ::wheels::layout::PrefixDecodable>::decode_prefix(payload)?;
+                if remaining.len() > payload.len() {
+                    return Err(::wheels::DataLayoutError::InvalidDataLength);
+                }
+                offset = bytes.len() - remaining.len();
+            },
             Self::FixedLayoutOption { ty, tagged: false } => validate_remainder_option(
                 quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN),
                 quote!(<#ty as ::wheels::layout::Decodable>::decode(&bytes[offset..])?;),
@@ -994,7 +1039,7 @@ impl FieldLayout {
                             Some(align) if align > 1 => {
                                 let elem_align = usize_lit(align);
                                 quote! {
-                                    if len != 0 && data_offset % #elem_align != 0 {
+                                    if len != 0 && !bytes.as_ptr().wrapping_add(data_offset).addr().is_multiple_of(#elem_align) {
                                         ::pinocchio_log::log!(
                                             "Invalid alignment for field {}: element data starts at offset {}, expected {}-byte alignment",
                                             #field_name,
@@ -1055,7 +1100,7 @@ impl FieldLayout {
                 let alignment_check = if elem.align() > 1 {
                     let elem_align = usize_lit(elem.align());
                     quote! {
-                        if offset != bytes.len() && offset % #elem_align != 0 {
+                        if offset != bytes.len() && !bytes.as_ptr().wrapping_add(offset).addr().is_multiple_of(#elem_align) {
                             ::pinocchio_log::log!(
                                 "Invalid alignment for field {}: element data starts at offset {}, expected {}-byte alignment",
                                 #field_name,
@@ -1171,6 +1216,10 @@ impl FieldLayout {
                     },
                 }
             }
+            Self::Enum { .. } => quote! {
+                let unwritten = ::wheels::layout::Encodable::encode_to(&self.#field_ident, &mut bytes[offset..])?.len();
+                offset = bytes.len() - unwritten;
+            },
             Self::FixedLayoutOption { ty, tagged } => {
                 let write_tag = tagged.then(|| {
                     quote! {
@@ -1291,6 +1340,7 @@ impl FieldLayout {
                     None
                 }
             }
+            Self::Enum { ty, .. } => Some(quote!(#ty: ::wheels::layout::EnumLayout)),
             Self::FixedLayoutOption { ty, .. } => {
                 Some(quote!(#ty: ::wheels::layout::FixedSizeLayout))
             }
@@ -1626,6 +1676,19 @@ impl FieldLayout {
                         })
                     }
                 }
+            }
+            Self::Enum { ty, .. } => {
+                let start = field_offset.view_expr();
+                let end = next_variable_offset_index.map_or_else(
+                    || quote!(self.bytes.len()),
+                    |index| quote!(self.field_offsets[#index]),
+                );
+                Ok(quote! {
+                    pub fn #field_ident(&self) -> <#ty as ::wheels::layout::Decodable>::View<'a> {
+                        <#ty as ::wheels::layout::Decodable>::decode(&self.bytes[#start..#end])
+                            .expect("validated enum field")
+                    }
+                })
             }
             Self::FixedLayoutOption { ty, tagged } => {
                 let offset_expr = field_offset.view_expr();
@@ -1963,13 +2026,6 @@ fn parse_field_layout(
         };
     }
 
-    if !attribute.is_empty() {
-        return Err(syn::Error::new_spanned(
-            field,
-            "attributes are allowed on Vec or Option field only",
-        ));
-    }
-
     if is_string(ty) {
         return Err(syn::Error::new_spanned(
             field,
@@ -1977,10 +2033,29 @@ fn parse_field_layout(
         ));
     }
 
-    Ok(FieldLayout::Value {
-        value: parse_value_kind(ty, UNSUPPORTED_FIELD_MESSAGE)?,
-        optional: OptionalKind::No,
-    })
+    match parse_value_kind(ty, UNSUPPORTED_FIELD_MESSAGE) {
+        Ok(value) if !attribute.remainder => Ok(FieldLayout::Value {
+            value,
+            optional: OptionalKind::No,
+        }),
+        Ok(_) => Err(syn::Error::new_spanned(
+            field,
+            "#[remainder] requires a Vec, Option, or enum layout field",
+        )),
+        Err(_) if matches!(ty, Type::Path(_)) => {
+            if option_encoding == StructOptionEncoding::Implicit {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "option = implicit cannot infer option presence alongside an enum field",
+                ));
+            }
+            Ok(FieldLayout::Enum {
+                ty: ty.clone(),
+                remainder: attribute.remainder,
+            })
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2035,45 +2110,7 @@ fn parse_args(attr: &str) -> syn::Result<LayoutArgs> {
                 }
             }
             Meta::NameValue(meta) if meta.path.is_ident("buffer_offset") => {
-                match meta.value {
-                    Expr::Lit(ExprLit {
-                        lit: Lit::Int(lit_int),
-                        ..
-                    }) => {
-                        let value: usize = lit_int.base10_parse()?;
-                        if value <= 7 {
-                            buffer_offset = Some(BufferOffset::Fixed(value));
-                        } else {
-                            return Err(syn::Error::new_spanned(
-                                lit_int,
-                                "buffer_offset must be in the range 0..=7",
-                            ));
-                        }
-                    }
-                    Expr::Path(value) => {
-                        let Some(ident) = value.path.get_ident() else {
-                            return Err(syn::Error::new_spanned(
-                                value,
-                                "buffer_offset must be an integer in 0..=7 or `any`",
-                            ));
-                        };
-
-                        if ident == "any" {
-                            buffer_offset = Some(BufferOffset::Any);
-                        } else {
-                            return Err(syn::Error::new_spanned(
-                                ident,
-                                "buffer_offset must be an integer in 0..=7 or `any`",
-                            ));
-                        }
-                    }
-                    other => {
-                        return Err(syn::Error::new_spanned(
-                            other,
-                            "buffer_offset must be an integer in 0..=7 or `any`",
-                        ));
-                    }
-                }
+                buffer_offset = Some(BufferOffset::parse(&meta.value)?);
             }
             _ => {
                 return Err(syn::Error::new_spanned(
@@ -2278,7 +2315,7 @@ fn exact_data_lens(layouts: &[FieldLayout]) -> Option<Vec<usize>> {
                     BTreeSet::from([0, value.size()])
                 }
             },
-            FieldLayout::FixedLayoutOption { .. } => return None,
+            FieldLayout::FixedLayoutOption { .. } | FieldLayout::Enum { .. } => return None,
             FieldLayout::Vec { .. }
             | FieldLayout::RemainderVec { .. }
             | FieldLayout::RemainderLayoutVec { .. } => return None,
@@ -2394,10 +2431,10 @@ fn data_len_validation(
 }
 
 fn validate_borrowed_field_alignment(
-    _struct_name: &Ident,
     fields: &syn::punctuated::Punctuated<syn::Field, Token![,]>,
     layouts: &[FieldLayout],
     args: &LayoutArgs,
+    schema_checks: &mut Vec<proc_macro2::TokenStream>,
 ) -> syn::Result<()> {
     for (index, (field, layout)) in fields.iter().zip(layouts.iter()).enumerate() {
         let Some(requirement) = borrowed_requirement(layout) else {
@@ -2423,39 +2460,38 @@ fn validate_borrowed_field_alignment(
             ));
         }
 
-        let start_residues = possible_start_residues(&layouts[..index], align);
+        let (start_residues, enums) = possible_start_residues(&layouts[..index], align);
         let aligned_residues = shift_residues(
             &start_residues,
             buffer_offset + requirement.payload_shift(),
             align,
         );
-        if aligned_residues.len() == 1 && aligned_residues.contains(&0) {
-            continue;
-        }
-
-        if let Some(start_offset) = exact_start_offset(&layouts[..index]) {
+        if aligned_residues.len() != 1 {
             return Err(syn::Error::new(
                 field_ident.span(),
-                requirement.fixed_offset_alignment_message(
-                    field_ident,
-                    buffer_offset,
-                    start_offset,
-                ),
+                requirement.variable_offset_alignment_message(field_ident, buffer_offset),
             ));
         }
-
-        if aligned_residues.len() == 1 {
-            let residue = *aligned_residues.first().expect("single residue");
-            return Err(syn::Error::new(
-                field_ident.span(),
-                requirement.stable_but_misaligned_message(field_ident, buffer_offset, residue),
-            ));
+        let residue = *aligned_residues.first().expect("single residue");
+        if !enums.is_empty() {
+            let offset = offset_after_enums(residue, &enums, align);
+            let message = format!("field `{field_ident}` requires {align}-byte alignment after the preceding enum fields");
+            let doc = format!("Field `{field_ident}`");
+            schema_checks.push(quote! {
+                #[doc = #doc]
+                const _: () = assert!(#offset == 0, #message);
+            });
+        } else if residue != 0 {
+            let message = match exact_start_offset(&layouts[..index]) {
+                Some(start) => {
+                    requirement.fixed_offset_alignment_message(field_ident, buffer_offset, start)
+                }
+                None => {
+                    requirement.stable_but_misaligned_message(field_ident, buffer_offset, residue)
+                }
+            };
+            return Err(syn::Error::new(field_ident.span(), message));
         }
-
-        return Err(syn::Error::new(
-            field_ident.span(),
-            requirement.variable_offset_alignment_message(field_ident, buffer_offset),
-        ));
     }
 
     Ok(())
@@ -2614,7 +2650,9 @@ fn borrowed_requirement(layout: &FieldLayout) -> Option<BorrowedRequirement> {
                 optional_kind: *optional,
             }),
         },
-        FieldLayout::FixedLayoutOption { .. } | FieldLayout::RemainderLayoutVec { .. } => None,
+        FieldLayout::FixedLayoutOption { .. }
+        | FieldLayout::Enum { .. }
+        | FieldLayout::RemainderLayoutVec { .. } => None,
         FieldLayout::Vec { elem, flexible } => elem
             .borrowed_slice_alignment()
             .filter(|align| *align > 1)
@@ -2643,13 +2681,16 @@ fn exact_start_offset(layouts: &[FieldLayout]) -> Option<usize> {
     Some(offset)
 }
 
+/// Enum widths come from the compiled child types. Keep them separate from the
+/// offsets the macro can calculate from the other fields' declarations.
 fn possible_start_residues<'a>(
     layouts: impl IntoIterator<Item = &'a FieldLayout>,
     modulus: usize,
-) -> BTreeSet<usize> {
+) -> (BTreeSet<usize>, Vec<&'a Type>) {
     let mut residues = BTreeSet::from([0usize]);
+    let mut enums = Vec::new();
     for layout in layouts {
-        let len_residues = possible_len_residues(layout, modulus);
+        let len_residues = possible_len_residues(layout, modulus, &mut enums);
         let mut next = BTreeSet::new();
         for start in &residues {
             for len in &len_residues {
@@ -2658,7 +2699,19 @@ fn possible_start_residues<'a>(
         }
         residues = next;
     }
-    residues
+    (residues, enums)
+}
+
+fn offset_after_enums(offset: usize, enums: &[&Type], modulus: usize) -> proc_macro2::TokenStream {
+    let offset = offset % modulus;
+    if enums.is_empty() {
+        return quote!(#offset);
+    }
+    let widths = enums.iter().map(|ty| quote! {
+        <#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN
+            .expect("a preceding enum must have a fixed encoded width to prove field alignment") % #modulus
+    });
+    quote!((#offset #(+ #widths)*) % #modulus)
 }
 
 fn shift_residues(residues: &BTreeSet<usize>, shift: usize, modulus: usize) -> BTreeSet<usize> {
@@ -2668,7 +2721,11 @@ fn shift_residues(residues: &BTreeSet<usize>, shift: usize, modulus: usize) -> B
         .collect()
 }
 
-fn possible_len_residues(layout: &FieldLayout, modulus: usize) -> BTreeSet<usize> {
+fn possible_len_residues<'a>(
+    layout: &'a FieldLayout,
+    modulus: usize,
+    enums: &mut Vec<&'a Type>,
+) -> BTreeSet<usize> {
     if modulus == 1 {
         return BTreeSet::from([0]);
     }
@@ -2681,6 +2738,10 @@ fn possible_len_residues(layout: &FieldLayout, modulus: usize) -> BTreeSet<usize
                 BTreeSet::from([0, value.size() % modulus])
             }
         },
+        FieldLayout::Enum { ty, .. } => {
+            enums.push(ty);
+            BTreeSet::from([0])
+        }
         FieldLayout::FixedLayoutOption { .. } | FieldLayout::RemainderLayoutVec { .. } => {
             (0..modulus).collect()
         }
@@ -2735,12 +2796,6 @@ struct FieldAttributes {
     flexible: Option<usize>,
     remainder: bool,
     element_size: Option<ElementSize>,
-}
-
-impl FieldAttributes {
-    fn is_empty(self) -> bool {
-        self.flexible.is_none() && !self.remainder && self.element_size.is_none()
-    }
 }
 
 /// The `#[element_size]` setting on a vector of user-defined layouts.
