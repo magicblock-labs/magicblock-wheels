@@ -376,6 +376,9 @@ impl<G: LayoutWriteGuard> LayoutWriteGuard for MaxLenWriteGuard<G> {
 
     fn preferred_growth_len(&self, requested_len: usize) -> usize {
         let stepped = self.len().saturating_add(self.resize_step);
+        // INVARIANT: `resize_step` is only a preferred additive growth amount.
+        // The returned length must never exceed `max_data_len`; callers rely on
+        // the final growth being clamped to their exact maximum.
         self.borrowed
             .preferred_growth_len(requested_len.max(stepped))
             .min(self.max_data_len)
