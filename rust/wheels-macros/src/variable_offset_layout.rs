@@ -83,7 +83,8 @@ pub(crate) fn expand_variable_offset_layout(
     let mut update_maxmin_datalen =
         |(slot_min_len_expr, slot_min_len): SlotLen, (slot_max_len_expr, slot_max_len): SlotLen| {
             min_datalen = min_datalen.and_then(|len| slot_min_len.map(|slot_len| len + slot_len));
-            max_datalen = max_datalen.and_then(|len| slot_max_len.map(|slot_len| len + slot_len));
+            max_datalen = max_datalen
+                .and_then(|len| slot_max_len.map(|slot_len| len.saturating_add(slot_len)));
             if min_datalen_expr.is_empty() {
                 min_datalen_expr = slot_min_len_expr;
                 max_datalen_expr = slot_max_len_expr;
@@ -719,13 +720,17 @@ impl FieldLayout {
             Self::Vec { elem, flexible } => {
                 let elem_size_expr = elem.size_expr();
                 let len_width_lit = usize_lit(flexible.len_width);
-                let capacity_lit = usize_lit(flexible.capacity());
+                let capacity = flexible.capacity();
+                let capacity_lit = usize_lit(capacity);
                 Err((
                     (quote!(#len_width_lit), Some(flexible.len_width)),
                     (
-                        quote!(#len_width_lit + #elem_size_expr * #capacity_lit),
-                        elem.known_size()
-                            .map(|elem_size| flexible.len_width + elem_size * flexible.capacity()),
+                        quote!(usize::saturating_mul(#capacity_lit, #elem_size_expr).saturating_add(#len_width_lit)),
+                        elem.known_size().map(|size| {
+                            capacity
+                                .saturating_mul(size)
+                                .saturating_add(flexible.len_width)
+                        }),
                     ),
                 ))
             }
