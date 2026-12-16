@@ -423,15 +423,20 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
     }
 }
 
-/// Declares an enum wire format and generates a matching borrowed `NameView`.
+/// Declares an enum wire format and generates its encoder and decoder.
 ///
 /// | Declaration | Bytes | How to choose |
 /// |---|---|---|
 /// | `#[enum_layout(buffer_offset = any)]` or `#[enum_layout(buffer_offset = any, discriminator = tag)]` | `[tag][payload]` | Use for new formats. Variants receive tags in declaration order, starting at `0`. Two variants may wrap the same layout. |
 /// | `#[enum_layout(buffer_offset = any, discriminator = len)]` | `[payload]` | Use when the caller supplies an exact frame and each variant has a distinct fixed encoded length. A unit variant occupies zero bytes. |
 ///
-/// A variant can be a unit or wrap one Wheels layout. Matching the generated
-/// view gives access to the child view, including its original payload bytes.
+/// An enum with only unit variants decodes to itself. For example, decoding
+/// `Switch { On, Off }` returns a `Switch` you can pass directly to your code.
+/// Adding the first payload variant changes the decoded type to `SwitchView<'a>`.
+///
+/// A variant can wrap one Wheels layout. Matching the generated view gives
+/// access to its decoded payload. Generated views derive `Debug`, so a unit-only
+/// enum used as a variant payload must implement `Debug` too.
 /// A tagged enum can also declare `#[remainder] Data(Vec<u8>)` directly on a
 /// variant. Its wire format is `[tag][bytes]`, with no count. Matching
 /// `NameView::Data(bytes)` yields an `&[u8]` borrowed from the exact frame.

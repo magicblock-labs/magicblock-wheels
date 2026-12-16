@@ -13,6 +13,7 @@ use wheels::{
 struct Aligned<const N: usize>([u8; N]);
 
 #[enum_layout(buffer_offset = 0)]
+#[derive(Debug)]
 enum Switch {
     On,
     Off,
@@ -31,7 +32,11 @@ fn unit_variants_use_one_byte() {
         Switch::decode(&bytes.0[1..]).unwrap_err(),
         DataLayoutError::InvalidBufferOffset
     );
-    assert!(matches!(Switch::decode(&bytes.0[..1]), Ok(SwitchView::Off)));
+    let switch: Switch = Switch::decode(&bytes.0[..1]).unwrap();
+    assert!(matches!(switch, Switch::Off));
+    let (switch, rest) = Switch::decode_prefix(&bytes.0).unwrap();
+    assert!(matches!(switch, Switch::Off));
+    assert_eq!(rest, &bytes.0[1..]);
     assert_eq!(
         Switch::On.encode_to(&mut []).unwrap_err(),
         DataLayoutError::OutputBufferTooSmall
@@ -130,7 +135,7 @@ fn tag_at_offset_seven_places_its_payload_at_zero() {
         .unwrap();
     assert!(matches!(
         Request::decode(&bytes.0[7..]),
-        Ok(RequestView::Switch(SwitchView::On))
+        Ok(RequestView::Switch(Switch::On))
     ));
 
     Request::Indexed(IndexedCloseArgs { escrow_index: 5 })

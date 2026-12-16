@@ -197,7 +197,7 @@ fn select_variant(
     quote!(match self { #(#cases)* })
 }
 
-/// Generates the owned encoder and the matching enum of borrowed payload views.
+/// Generates the enum's encoder and decoder. Payload variants also get a borrowed view.
 pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<TokenStream> {
     let (buffer_offset, discriminator) = parse_args(attr)?;
     if !input.generics.params.is_empty() || input.generics.where_clause.is_some() {
@@ -233,7 +233,6 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         .collect::<syn::Result<Vec<_>>>()?;
 
     let name = &input.ident;
-    let view = format_ident!("{}View", name);
     let vis = &input.vis;
     let header = usize::from(tagged);
     let payloads: Vec<_> = variants.iter().filter_map(|v| v.payload.layout()).collect();
@@ -241,6 +240,11 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         .iter()
         .any(|v| matches!(v.payload, VariantPayload::RemainderBytes));
     let all_unit = payloads.is_empty() && !has_remainder;
+    let view = if all_unit {
+        format_ident!("Self")
+    } else {
+        format_ident!("{}View", name)
+    };
     let read_prefix = tagged && !has_remainder;
     let lifetime = (!all_unit).then(|| quote!(<'a>));
 
@@ -269,20 +273,11 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         })
     });
 
-    let mut view_variants = Vec::new();
     let mut decoders = Vec::new();
     let mut min_lens = Vec::new();
     let mut max_lens = Vec::new();
     let mut lengths = Vec::new();
     for variant in &variants {
-        let id = variant.name;
-        let docs = &variant.docs;
-        let view_payload = match variant.payload {
-            VariantPayload::Unit => quote!(),
-            VariantPayload::Layout(ty) => quote!((<#ty as ::wheels::layout::Decodable>::View<'a>)),
-            VariantPayload::RemainderBytes => quote!((&'a [u8])),
-        };
-        view_variants.push(quote!(#(#docs)* #id #view_payload));
         let (min, max) = match variant.payload {
             VariantPayload::Unit => (quote!(0usize), quote!(0usize)),
             VariantPayload::Layout(ty) => (
@@ -476,11 +471,26 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             }
         }
     };
-    let view_doc = format!("Borrowed variants returned when decoding [`{name}`]. Each payload view refers to the original input.");
+    let view_definition = (!all_unit).then(|| {
+        let doc = format!("Variants returned when decoding [`{name}`]. Borrowed payloads refer to the original input.");
+        let view_variants = variants.iter().map(|variant| {
+            let id = variant.name;
+            let docs = &variant.docs;
+            let payload = match variant.payload {
+                VariantPayload::Unit => quote!(),
+                VariantPayload::Layout(ty) => quote!((<#ty as ::wheels::layout::Decodable>::View<'a>)),
+                VariantPayload::RemainderBytes => quote!((&'a [u8])),
+            };
+            quote!(#(#docs)* #id #payload)
+        });
+        quote! {
+            #[doc = #doc]
+            #[derive(::core::fmt::Debug)]
+            #vis enum #view<'a> { #(#view_variants,)* }
+        }
+    });
     let generated = quote! {
-        #[doc = #view_doc]
-        #[derive(::core::fmt::Debug)]
-        #vis enum #view #lifetime { #(#view_variants,)* }
+        #view_definition
 
         #layout_placement
         #checks

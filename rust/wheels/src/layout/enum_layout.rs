@@ -34,7 +34,21 @@
 /// enum Action { #[tag = 7] Read }
 /// ```
 ///
-/// Length-based formats require a distinct fixed size for each payload.
+/// In a length-based format, a single unit variant decodes directly from an empty frame.
+///
+/// ```
+/// use wheels::{enum_layout, layout::Decodable, DataLayoutError};
+///
+/// #[enum_layout(buffer_offset = any, discriminator = len)]
+/// enum Close { Plain }
+///
+/// let close: Close = Close::decode(&[])?;
+/// assert!(matches!(close, Close::Plain));
+/// assert!(matches!(Close::decode(&[0]), Err(DataLayoutError::InvalidDataLength)));
+/// # Ok::<(), DataLayoutError>(())
+/// ```
+///
+/// Every variant in a length-based format must have a distinct fixed size.
 /// Here both variants would encode as one byte.
 ///
 /// ```compile_fail,E0080
@@ -78,6 +92,7 @@
 /// # extern crate alloc;
 /// use wheels::{enum_layout, variable_offset_layout};
 /// #[enum_layout(buffer_offset = any, discriminator = len)]
+/// #[derive(Debug)]
 /// enum Close { Plain }
 /// #[enum_layout(buffer_offset = any)]
 /// enum Action { Idle, Close(Close) }
