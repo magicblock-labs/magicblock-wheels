@@ -43,24 +43,24 @@ fn unit_variants_use_one_byte() {
     );
 }
 
-#[variable_offset_layout(buffer_offset = 2)]
-struct AtTwo {
-    value: u8,
-}
-
-#[enum_layout(buffer_offset = 1)]
-enum Positioned {
-    Value(AtTwo),
-}
-
-#[variable_offset_layout(buffer_offset = 0)]
-struct AlignedCommand {
-    prefix: u8,
-    action: Positioned,
-}
-
 #[test]
 fn child_placement_accounts_for_the_tag() {
+    #[variable_offset_layout(buffer_offset = 2)]
+    struct AtTwo {
+        value: u8,
+    }
+
+    #[enum_layout(buffer_offset = 1)]
+    enum Positioned {
+        Value(AtTwo),
+    }
+
+    #[variable_offset_layout(buffer_offset = 0)]
+    struct AlignedCommand {
+        prefix: u8,
+        action: Positioned,
+    }
+
     assert_eq!(Positioned::BUFFER_OFFSET, Some(1));
     let bytes = Aligned([0, 0, 42, 0]);
     let view = AlignedCommand::decode(&bytes.0[..3]).unwrap();
@@ -82,16 +82,17 @@ struct Flag {
     mode: Option<u8>,
 }
 
-#[enum_layout(buffer_offset = 2, discriminator = len)]
-enum FlagRecord {
-    Empty,
-    Set(Flag),
-}
-
 #[test]
 fn length_selects_a_variant_before_validating_its_payload() {
+    #[enum_layout(buffer_offset = 2, discriminator = len)]
+    enum FlagRecord {
+        Empty,
+        Set(Flag),
+    }
+
     assert_eq!(Flag::DATA_LEN, 2);
     let record = FlagRecord::Set(Flag { mode: Some(6) });
+    // With `discriminator = len`, the two-byte frame selects `Set`. The `1` marks `Some`.
     assert_eq!(record.encode().unwrap(), &[1, 6]);
     assert_eq!(FlagRecord::BUFFER_OFFSET, Some(2));
     let mut bytes = Aligned([0, 0, 1, 6]);
@@ -115,19 +116,41 @@ fn length_selects_a_variant_before_validating_its_payload() {
     );
 }
 
+#[test]
+fn tagged_flag_record_writes_the_enum_tag_before_the_option_tag() {
+    // The tag at offset 1 places the same `Flag` payload at its required offset 2.
+    #[enum_layout(buffer_offset = 1, discriminator = tag)]
+    enum FlagRecord {
+        Empty,
+        Set(Flag),
+    }
+
+    let record = FlagRecord::Set(Flag { mode: Some(6) });
+    let mut bytes = Aligned([0; 4]);
+    let frame = &mut bytes.0[1..];
+    record.encode_to(frame).unwrap();
+    // The first `1` selects `Set`. The second marks `Some`.
+    assert_eq!(frame, &[1, 1, 6]);
+    let FlagRecordView::Set(flag) = FlagRecord::decode(frame).unwrap() else {
+        panic!("expected Set")
+    };
+    assert_eq!(flag.mode(), Some(6));
+    assert_eq!(FlagRecord::Empty.encode().unwrap(), &[0]);
+}
+
 #[variable_offset_layout(buffer_offset = any)]
 struct IndexedCloseArgs {
     escrow_index: u8,
 }
 
-#[enum_layout(discriminator = tag, buffer_offset = 7)]
-enum Request {
-    Switch(Switch),
-    Indexed(IndexedCloseArgs),
-}
-
 #[test]
 fn tag_at_offset_seven_places_its_payload_at_zero() {
+    #[enum_layout(discriminator = tag, buffer_offset = 7)]
+    enum Request {
+        Switch(Switch),
+        Indexed(IndexedCloseArgs),
+    }
+
     assert_eq!(Request::BUFFER_OFFSET, Some(7));
     let mut bytes = Aligned([0; 9]);
     Request::Switch(Switch::On)
@@ -160,15 +183,15 @@ enum Action {
     Append(CountedBytes),
 }
 
-#[variable_offset_layout(buffer_offset = any)]
-struct Command {
-    flags: Option<u8>,
-    action: Action,
-    nonce: u16,
-}
-
 #[test]
 fn tagged_payload_finds_the_next_field_and_preserves_the_suffix() {
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Command {
+        flags: Option<u8>,
+        action: Action,
+        nonce: u16,
+    }
+
     assert_eq!(Command::DATA_LEN_RANGE, (4, 261));
     for (action, wire) in [
         (
@@ -244,16 +267,17 @@ enum AsyncShuttleCloseArgs {
     Stash(IndexedStashCloseArgs),
 }
 
-#[variable_offset_layout(buffer_offset = any)]
-struct CloseInstruction {
-    opcode: u8,
-    #[remainder]
-    args: AsyncShuttleCloseArgs,
-}
-
 #[test]
 fn close_formats_are_selected_by_exact_payload_length() {
     use AsyncShuttleCloseArgs as Close;
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct CloseInstruction {
+        opcode: u8,
+        #[remainder]
+        args: AsyncShuttleCloseArgs,
+    }
+
     assert_eq!(IndexedCloseArgs::DATA_LEN, 1);
     assert_eq!(SponsoredCloseArgs::DATA_LEN, 32);
     assert_eq!(IndexedStashCloseArgs::DATA_LEN, 34);
