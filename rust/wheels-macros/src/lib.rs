@@ -433,6 +433,8 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
 /// An enum with only unit variants decodes to itself. For example, decoding
 /// `Switch { On, Off }` returns a `Switch` you can pass directly to your code.
 /// Adding the first payload variant changes the decoded type to `SwitchView<'a>`.
+/// If the enum is marked `#[non_exhaustive]`, its generated view carries the same
+/// attribute, so downstream crates must include a catch-all arm when matching it.
 ///
 /// A variant can wrap one Wheels layout. Matching the generated view gives
 /// access to its decoded payload. Generated views derive `Debug`, so a unit-only

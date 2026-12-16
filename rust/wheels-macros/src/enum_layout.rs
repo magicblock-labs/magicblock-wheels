@@ -473,6 +473,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
     };
     let view_definition = (!all_unit).then(|| {
         let doc = format!("Variants returned when decoding [`{name}`]. Borrowed payloads refer to the original input.");
+        let non_exhaustive = input.attrs.iter().find(|attr| attr.path().is_ident("non_exhaustive"));
         let view_variants = variants.iter().map(|variant| {
             let id = variant.name;
             let docs = &variant.docs;
@@ -486,6 +487,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         quote! {
             #[doc = #doc]
             #[derive(::core::fmt::Debug)]
+            #non_exhaustive
             #vis enum #view<'a> { #(#view_variants,)* }
         }
     });
@@ -519,6 +521,29 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_inherits_non_exhaustive_only_when_requested() {
+        for attr in [quote!(), quote!(#[non_exhaustive])] {
+            let input = syn::parse_quote!(#attr enum Request { Read(Index) });
+            let output = expand(quote!(buffer_offset = any), input).unwrap();
+            let file: syn::File = syn::parse2(output).unwrap();
+            let view = file
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    syn::Item::Enum(view) if view.ident == "RequestView" => Some(view),
+                    _ => None,
+                })
+                .expect("generated RequestView");
+            assert_eq!(
+                view.attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("non_exhaustive")),
+                !attr.is_empty()
+            );
+        }
+    }
 
     #[test]
     fn enum_requires_a_valid_buffer_offset() {
