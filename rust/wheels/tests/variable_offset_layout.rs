@@ -683,6 +683,46 @@ fn variable_layout_rejects_fixed_size_layout_vec_capacity_overflow() {
     );
 }
 
+#[test]
+fn nested_counted_vectors_saturate_the_maximum_encoded_length() {
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Item {
+        #[flexible = 4]
+        payload: Vec<u8>,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Batch {
+        #[flexible = 4]
+        #[element_size = variable]
+        items: Vec<Item>,
+    }
+
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Envelope {
+        version: u8,
+        #[flexible]
+        batch: Option<Batch>,
+    }
+
+    assert_eq!(
+        Item::DATA_LEN_RANGE,
+        (4, 4usize.saturating_add(u32::MAX as usize))
+    );
+    assert_eq!(Batch::DATA_LEN_RANGE, (4, usize::MAX));
+    assert_eq!(Envelope::MIN_DATA_LEN, 2);
+    assert_eq!(Envelope::MAX_DATA_LEN, usize::MAX);
+    assert!(Batch::decode(&[0; 4]).unwrap().items().is_empty());
+
+    let batch = Batch {
+        items: vec![Item { payload: vec![42] }],
+    };
+    let bytes = batch.encode().unwrap();
+    assert_eq!(bytes, [1, 0, 0, 0, 1, 0, 0, 0, 42]);
+    let items = Batch::decode(&bytes).unwrap().items();
+    assert_eq!(items.get(0).unwrap().payload(), &[42]);
+}
+
 #[variable_offset_layout(buffer_offset = any)]
 struct PrefixEntry {
     id: u16,

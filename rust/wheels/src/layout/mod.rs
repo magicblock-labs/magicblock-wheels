@@ -496,6 +496,7 @@ pub trait FixedSizeLayout: Encodable + Decodable {
 /// ```
 pub trait LayoutBounds {
     const MIN_DATA_LEN: usize;
+    /// Generated layouts use `usize::MAX` when their maximum encoded length exceeds `usize`.
     const MAX_DATA_LEN: usize;
 
     /// The encoded width in bytes when every value has the same width.

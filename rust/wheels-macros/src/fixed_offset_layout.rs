@@ -260,7 +260,7 @@ pub(crate) fn expand_fixed_offset_layout(
     };
     let (datalen_vars, min_len, encoded_len_expr) = match trailing_variable_field {
         Some((field, tail)) => {
-            let (header_size, max_datalen) = tail.field_len_bounds();
+            let (header_size, max_payload_len) = tail.header_and_max_payload_len();
             let encoded_len = match tail {
                 ComptimeOptionalLen::ArrayLen {
                     len_width,
@@ -300,7 +300,7 @@ pub(crate) fn expand_fixed_offset_layout(
                 quote! {
                     /// Minimum encoded length, including the trailing field's headers.
                     pub const MIN_DATA_LEN: usize = #datalen_expr + #header_size;
-                    pub const MAX_DATA_LEN: usize = #datalen_expr + #max_datalen;
+                    pub const MAX_DATA_LEN: usize = Self::MIN_DATA_LEN.saturating_add(#max_payload_len);
                 },
                 quote!(Self::MIN_DATA_LEN),
                 encoded_len,
@@ -758,21 +758,22 @@ enum ComptimeOptionalLen {
 }
 
 impl ComptimeOptionalLen {
-    fn field_len_bounds(&self) -> (syn::LitInt, proc_macro2::TokenStream) {
+    fn header_and_max_payload_len(&self) -> (syn::LitInt, proc_macro2::TokenStream) {
         match self {
             Self::ArrayLen {
                 len_width,
                 elem_size,
             } => {
                 let max_capacity = usize_lit(max_len_for_width(*len_width));
-                let header_size = usize_lit(2 * len_width);
-                let max = quote!(#header_size + #max_capacity * #elem_size);
-                (header_size, max)
+                (
+                    usize_lit(2 * len_width),
+                    quote!(usize::saturating_mul(#max_capacity, #elem_size)),
+                )
             }
-            Self::Option { value_size } => (usize_lit(1), quote!(1usize + #value_size)),
+            Self::Option { value_size } => (usize_lit(1), value_size.clone()),
             Self::NestedLayoutOption { ty } => (
                 usize_lit(1),
-                quote!(1usize + <#ty as ::wheels::layout::LayoutBounds>::MAX_DATA_LEN),
+                quote!(<#ty as ::wheels::layout::LayoutBounds>::MAX_DATA_LEN),
             ),
         }
     }
