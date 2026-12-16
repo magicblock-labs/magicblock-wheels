@@ -294,7 +294,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         } else {
             let len = variant.payload.layout().map_or(
                 quote!(0usize),
-                |ty| quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN),
+                |ty| quote!(::wheels::layout::__enum_decode::Payload::<#ty>::FIXED_LEN),
             );
             lengths.push(len.clone());
             len

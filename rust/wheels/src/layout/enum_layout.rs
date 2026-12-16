@@ -34,6 +34,32 @@
 /// enum Action { #[tag = 7] Read }
 /// ```
 ///
+/// A following borrowed field must be aligned for every variant. Here the enum
+/// takes one or two bytes, so the first `u16` could start at byte 2 or byte 3.
+///
+/// ```compile_fail,E0080
+/// # extern crate alloc;
+/// use wheels::{enum_layout, variable_offset_layout};
+/// #[variable_offset_layout(buffer_offset = any)]
+/// struct Index { value: u8 }
+/// #[enum_layout(buffer_offset = any)]
+/// enum Action { Clear, Read(Index) }
+/// #[variable_offset_layout(buffer_offset = 0)]
+/// struct Record { action: Action, #[flexible = 1] samples: Vec<u16> }
+/// ```
+///
+/// Even a fixed-width enum can put the next field at the wrong address. Here
+/// the headerless vector starts at byte 1, just after the tag.
+///
+/// ```compile_fail,E0080
+/// # extern crate alloc;
+/// use wheels::{enum_layout, variable_offset_layout};
+/// #[enum_layout(buffer_offset = any)]
+/// enum Switch { On, Off }
+/// #[variable_offset_layout(buffer_offset = 0)]
+/// struct Record { switch: Switch, #[remainder] samples: Vec<u16> }
+/// ```
+///
 /// In a length-based format, a single unit variant decodes directly from an empty frame.
 ///
 /// ```
@@ -60,9 +86,10 @@
 /// enum Lookup { Source(Index), Destination(Index) }
 /// ```
 ///
-/// A variable-size child cannot identify a variant by a single length.
+/// A tagged child can identify a length-based variant if all its encodings have
+/// the same width. A variable-size child cannot identify it by a single length.
 ///
-/// ```compile_fail,E0277
+/// ```compile_fail,E0080
 /// # extern crate alloc;
 /// use wheels::{enum_layout, variable_offset_layout};
 /// #[variable_offset_layout(buffer_offset = any)]
@@ -176,11 +203,16 @@ pub const fn variant_len_bound(lengths: &[usize], minimum: bool) -> usize {
 #[doc(hidden)]
 pub mod decode {
     use crate::{
-        layout::{Decodable, PrefixDecodable},
+        layout::{Decodable, LayoutBounds, PrefixDecodable},
         DataLayoutError,
     };
 
     pub struct Payload<T>(core::marker::PhantomData<T>);
+
+    impl<T: LayoutBounds> Payload<T> {
+        pub const FIXED_LEN: usize = T::FIXED_DATA_LEN
+            .expect("a length-discriminated variant must have a fixed encoded width");
+    }
 
     impl<T: PrefixDecodable> Payload<T> {
         pub const SELF_DELIMITING: bool = true;

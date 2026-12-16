@@ -135,7 +135,7 @@ pub(crate) fn expand_variable_offset_layout(
         );
 
     validate_struct_options(struct_name, &fields.named, &field_layouts, &args)?;
-    validate_borrowed_field_alignment(struct_name, &fields.named, &field_layouts, &args)?;
+    validate_borrowed_field_alignment(&fields.named, &field_layouts, &args, &mut schema_checks)?;
 
     for (index, (field, field_layout)) in fields
         .named
@@ -218,10 +218,10 @@ pub(crate) fn expand_variable_offset_layout(
                     _ => other_fields.push(field),
                 }
             }
-            let field_starts = possible_start_residues(other_fields, 8);
+            let (field_starts, enums) = possible_start_residues(other_fields, 8);
             let child_offsets = field_starts
                 .iter()
-                .map(|start| (base + start + header_bytes) % 8);
+                .map(|start| offset_after_enums(base + start + header_bytes, &enums, 8));
             let doc = format!("Field `{field_ident}`");
             schema_checks.push(quote! {
                 #[doc = #doc]
@@ -843,7 +843,7 @@ impl FieldLayout {
                     && value.align() > 1
                 {
                     quote! {
-                        if data_offset % #value_align != 0 {
+                        if !bytes.as_ptr().wrapping_add(data_offset).addr().is_multiple_of(#value_align) {
                             ::pinocchio_log::log!(
                                 "Invalid alignment for field {}: payload starts at offset {}, expected {}-byte alignment",
                                 #field_name,
@@ -1039,7 +1039,7 @@ impl FieldLayout {
                             Some(align) if align > 1 => {
                                 let elem_align = usize_lit(align);
                                 quote! {
-                                    if len != 0 && data_offset % #elem_align != 0 {
+                                    if len != 0 && !bytes.as_ptr().wrapping_add(data_offset).addr().is_multiple_of(#elem_align) {
                                         ::pinocchio_log::log!(
                                             "Invalid alignment for field {}: element data starts at offset {}, expected {}-byte alignment",
                                             #field_name,
@@ -1100,7 +1100,7 @@ impl FieldLayout {
                 let alignment_check = if elem.align() > 1 {
                     let elem_align = usize_lit(elem.align());
                     quote! {
-                        if offset != bytes.len() && offset % #elem_align != 0 {
+                        if offset != bytes.len() && !bytes.as_ptr().wrapping_add(offset).addr().is_multiple_of(#elem_align) {
                             ::pinocchio_log::log!(
                                 "Invalid alignment for field {}: element data starts at offset {}, expected {}-byte alignment",
                                 #field_name,
@@ -2431,10 +2431,10 @@ fn data_len_validation(
 }
 
 fn validate_borrowed_field_alignment(
-    _struct_name: &Ident,
     fields: &syn::punctuated::Punctuated<syn::Field, Token![,]>,
     layouts: &[FieldLayout],
     args: &LayoutArgs,
+    schema_checks: &mut Vec<proc_macro2::TokenStream>,
 ) -> syn::Result<()> {
     for (index, (field, layout)) in fields.iter().zip(layouts.iter()).enumerate() {
         let Some(requirement) = borrowed_requirement(layout) else {
@@ -2460,39 +2460,38 @@ fn validate_borrowed_field_alignment(
             ));
         }
 
-        let start_residues = possible_start_residues(&layouts[..index], align);
+        let (start_residues, enums) = possible_start_residues(&layouts[..index], align);
         let aligned_residues = shift_residues(
             &start_residues,
             buffer_offset + requirement.payload_shift(),
             align,
         );
-        if aligned_residues.len() == 1 && aligned_residues.contains(&0) {
-            continue;
-        }
-
-        if let Some(start_offset) = exact_start_offset(&layouts[..index]) {
+        if aligned_residues.len() != 1 {
             return Err(syn::Error::new(
                 field_ident.span(),
-                requirement.fixed_offset_alignment_message(
-                    field_ident,
-                    buffer_offset,
-                    start_offset,
-                ),
+                requirement.variable_offset_alignment_message(field_ident, buffer_offset),
             ));
         }
-
-        if aligned_residues.len() == 1 {
-            let residue = *aligned_residues.first().expect("single residue");
-            return Err(syn::Error::new(
-                field_ident.span(),
-                requirement.stable_but_misaligned_message(field_ident, buffer_offset, residue),
-            ));
+        let residue = *aligned_residues.first().expect("single residue");
+        if !enums.is_empty() {
+            let offset = offset_after_enums(residue, &enums, align);
+            let message = format!("field `{field_ident}` requires {align}-byte alignment after the preceding enum fields");
+            let doc = format!("Field `{field_ident}`");
+            schema_checks.push(quote! {
+                #[doc = #doc]
+                const _: () = assert!(#offset == 0, #message);
+            });
+        } else if residue != 0 {
+            let message = match exact_start_offset(&layouts[..index]) {
+                Some(start) => {
+                    requirement.fixed_offset_alignment_message(field_ident, buffer_offset, start)
+                }
+                None => {
+                    requirement.stable_but_misaligned_message(field_ident, buffer_offset, residue)
+                }
+            };
+            return Err(syn::Error::new(field_ident.span(), message));
         }
-
-        return Err(syn::Error::new(
-            field_ident.span(),
-            requirement.variable_offset_alignment_message(field_ident, buffer_offset),
-        ));
     }
 
     Ok(())
@@ -2682,13 +2681,16 @@ fn exact_start_offset(layouts: &[FieldLayout]) -> Option<usize> {
     Some(offset)
 }
 
+/// Enum widths come from the compiled child types. Keep them separate from the
+/// offsets the macro can calculate from the other fields' declarations.
 fn possible_start_residues<'a>(
     layouts: impl IntoIterator<Item = &'a FieldLayout>,
     modulus: usize,
-) -> BTreeSet<usize> {
+) -> (BTreeSet<usize>, Vec<&'a Type>) {
     let mut residues = BTreeSet::from([0usize]);
+    let mut enums = Vec::new();
     for layout in layouts {
-        let len_residues = possible_len_residues(layout, modulus);
+        let len_residues = possible_len_residues(layout, modulus, &mut enums);
         let mut next = BTreeSet::new();
         for start in &residues {
             for len in &len_residues {
@@ -2697,7 +2699,19 @@ fn possible_start_residues<'a>(
         }
         residues = next;
     }
-    residues
+    (residues, enums)
+}
+
+fn offset_after_enums(offset: usize, enums: &[&Type], modulus: usize) -> proc_macro2::TokenStream {
+    let offset = offset % modulus;
+    if enums.is_empty() {
+        return quote!(#offset);
+    }
+    let widths = enums.iter().map(|ty| quote! {
+        <#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN
+            .expect("a preceding enum must have a fixed encoded width to prove field alignment") % #modulus
+    });
+    quote!((#offset #(+ #widths)*) % #modulus)
 }
 
 fn shift_residues(residues: &BTreeSet<usize>, shift: usize, modulus: usize) -> BTreeSet<usize> {
@@ -2707,7 +2721,11 @@ fn shift_residues(residues: &BTreeSet<usize>, shift: usize, modulus: usize) -> B
         .collect()
 }
 
-fn possible_len_residues(layout: &FieldLayout, modulus: usize) -> BTreeSet<usize> {
+fn possible_len_residues<'a>(
+    layout: &'a FieldLayout,
+    modulus: usize,
+    enums: &mut Vec<&'a Type>,
+) -> BTreeSet<usize> {
     if modulus == 1 {
         return BTreeSet::from([0]);
     }
@@ -2720,9 +2738,13 @@ fn possible_len_residues(layout: &FieldLayout, modulus: usize) -> BTreeSet<usize
                 BTreeSet::from([0, value.size() % modulus])
             }
         },
-        FieldLayout::FixedLayoutOption { .. }
-        | FieldLayout::Enum { .. }
-        | FieldLayout::RemainderLayoutVec { .. } => (0..modulus).collect(),
+        FieldLayout::Enum { ty, .. } => {
+            enums.push(ty);
+            BTreeSet::from([0])
+        }
+        FieldLayout::FixedLayoutOption { .. } | FieldLayout::RemainderLayoutVec { .. } => {
+            (0..modulus).collect()
+        }
         FieldLayout::Vec { elem, flexible } => {
             let Some(elem_size) = elem.known_size() else {
                 return (0..modulus).collect();

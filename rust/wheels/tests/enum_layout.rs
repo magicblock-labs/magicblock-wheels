@@ -44,6 +44,31 @@ fn unit_variants_use_one_byte() {
 }
 
 #[test]
+fn unit_enum_preserves_the_alignment_of_a_following_vector() {
+    #[variable_offset_layout(buffer_offset = 7)]
+    struct Record {
+        version: u8,
+        switch: Switch,
+        #[flexible = 1]
+        samples: Vec<u16>,
+    }
+
+    let record = Record {
+        version: 3,
+        switch: Switch::Off,
+        samples: vec![42],
+    };
+    let mut bytes = Aligned([0; 12]);
+    let frame = &mut bytes.0[7..];
+    assert!(record.encode_to(frame).unwrap().is_empty());
+    assert_eq!(frame, &[3, 1, 1, 42, 0]);
+    // The first sample is at byte 10, three bytes into the frame.
+    let view = Record::decode(frame).unwrap();
+    assert!(matches!(view.switch(), Switch::Off));
+    assert_eq!(view.samples(), &[42]);
+}
+
+#[test]
 fn child_placement_accounts_for_the_tag() {
     #[variable_offset_layout(buffer_offset = 2)]
     struct AtTwo {
@@ -57,7 +82,7 @@ fn child_placement_accounts_for_the_tag() {
 
     #[variable_offset_layout(buffer_offset = 0)]
     struct AlignedCommand {
-        prefix: u8,
+        prefix: Switch,
         action: Positioned,
     }
 
@@ -71,7 +96,7 @@ fn child_placement_accounts_for_the_tag() {
         DataLayoutError::InvalidBufferOffset
     );
     let value = AlignedCommand {
-        prefix: 0,
+        prefix: Switch::On,
         action: Positioned::Value(AtTwo { value: 42 }),
     };
     assert_eq!(value.encode().unwrap(), &bytes.0[..3]);
@@ -141,6 +166,37 @@ fn tagged_flag_record_writes_the_enum_tag_before_the_option_tag() {
 #[variable_offset_layout(buffer_offset = any)]
 struct IndexedCloseArgs {
     escrow_index: u8,
+}
+
+#[test]
+fn length_discriminator_accepts_a_tagged_payload_with_one_width() {
+    #[enum_layout(buffer_offset = any)]
+    enum Access {
+        Read(IndexedCloseArgs),
+        Write(IndexedCloseArgs),
+    }
+
+    #[enum_layout(buffer_offset = any, discriminator = len)]
+    enum Frame {
+        Empty,
+        Request(Access),
+    }
+
+    assert_eq!(Access::FIXED_DATA_LEN, Some(2));
+    assert_eq!(Frame::Empty.encode().unwrap(), []);
+    assert!(matches!(Frame::decode(&[]), Ok(FrameView::Empty)));
+    assert_eq!(
+        Access::Read(IndexedCloseArgs { escrow_index: 7 }).encoded_len(),
+        Ok(2)
+    );
+    let bytes = Frame::Request(Access::Write(IndexedCloseArgs { escrow_index: 7 }))
+        .encode()
+        .unwrap();
+    assert_eq!(bytes, [1, 7]);
+    let FrameView::Request(AccessView::Write(args)) = Frame::decode(&bytes).unwrap() else {
+        panic!("expected Write")
+    };
+    assert_eq!(args.escrow_index(), 7);
 }
 
 #[test]
