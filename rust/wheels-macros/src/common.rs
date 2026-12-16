@@ -1,6 +1,79 @@
 use proc_macro2::{Span, TokenStream};
-use quote::quote;
+use quote::{format_ident, quote};
 use syn::{Attribute, Expr, ExprLit, GenericArgument, Lit, LitInt, PathArguments, Type, TypePath};
+
+/// The same encoder runs on fields borrowed from a struct or a named enum variant.
+pub(crate) struct StructEncoder {
+    pub(crate) encoded_len: TokenStream,
+    write_fields: TokenStream,
+    name: syn::Ident,
+}
+
+impl StructEncoder {
+    pub(crate) fn new(
+        name: &syn::Ident,
+        encoded_len: TokenStream,
+        write_fields: TokenStream,
+    ) -> Self {
+        Self {
+            name: name.clone(),
+            encoded_len,
+            write_fields,
+        }
+    }
+
+    pub(crate) fn binding(index: usize) -> syn::Ident {
+        format_ident!("__field{index}")
+    }
+
+    pub(crate) fn pattern(fields: &syn::FieldsNamed) -> TokenStream {
+        let bindings = fields.named.iter().enumerate().map(|(index, field)| {
+            let name = field.ident.as_ref().expect("named field");
+            let binding = Self::binding(index);
+            quote!(#name: #binding)
+        });
+        quote!({ #(#bindings),* })
+    }
+
+    pub(crate) fn encode_to(&self, length: &TokenStream) -> TokenStream {
+        let name = &self.name;
+        let write = &self.write_fields;
+        quote! {
+            let len: ::core::result::Result<usize, ::wheels::DataLayoutError> = { #length };
+            let encoded_len = len?;
+            if out.len() < encoded_len {
+                ::pinocchio_log::log!(
+                    "bytes [len={}] are too small to encode {} which needs {} bytes",
+                    out.len(), stringify!(#name), encoded_len,
+                );
+                return Err(::wheels::DataLayoutError::OutputBufferTooSmall);
+            }
+            let (bytes, remaining) = out.split_at_mut(encoded_len);
+            #write
+            Ok(remaining)
+        }
+    }
+
+    pub(crate) fn impl_for_struct(&self, fields: &syn::FieldsNamed) -> TokenStream {
+        let name = &self.name;
+        let pattern = Self::pattern(fields);
+        let length = &self.encoded_len;
+        let write = self.encode_to(&quote!(self.encoded_len()));
+        quote! {
+            impl ::wheels::layout::Encodable for #name {
+                fn encoded_len(&self) -> ::core::result::Result<usize, ::wheels::DataLayoutError> {
+                    let Self #pattern = self;
+                    #length
+                }
+
+                fn encode_to<'a>(&self, out: &'a mut [u8]) -> ::core::result::Result<&'a mut [u8], ::wheels::DataLayoutError> {
+                    let Self #pattern = self;
+                    #write
+                }
+            }
+        }
+    }
+}
 
 // An 8-byte flexible length header can encode far beyond practical account
 // sizes. Generated layout bounds are `usize` constants computed as

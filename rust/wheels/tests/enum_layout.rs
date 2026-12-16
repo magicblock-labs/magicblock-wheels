@@ -254,6 +254,92 @@ fn tag_at_offset_seven_places_its_payload_at_zero() {
     assert_eq!(args.escrow_index(), 5);
 }
 
+#[test]
+fn inline_payloads_inherit_placement_and_borrow_the_original_bytes() {
+    #[enum_layout(buffer_offset = 7)]
+    enum Message {
+        #[fixed_offset_layout]
+        Reserved {
+            #[capacity = 2]
+            items: Vec<u8>,
+        },
+        #[variable_offset_layout]
+        Batch {
+            #[flexible = 1]
+            items: Vec<u8>,
+        },
+        #[variable_offset_layout]
+        Empty {},
+    }
+
+    assert_eq!(MessageReserved::BUFFER_OFFSET, Some(0));
+    assert_eq!(MessageBatch::BUFFER_OFFSET, Some(0));
+    assert_eq!(MessageReserved::DATA_LEN, 3);
+    assert_eq!(MessageBatch::DATA_LEN_RANGE, (1, 256));
+    assert_eq!(MessageEmpty::DATA_LEN, 0);
+    let mut input = Aligned([0xff; 12]);
+    let out = &mut input.0[7..];
+    assert_eq!(
+        Message::Reserved { items: vec![0; 3] }.encode_to(out),
+        Err(DataLayoutError::LengthExceedsCapacity)
+    );
+    assert_eq!(
+        Message::Batch {
+            items: vec![0; 256]
+        }
+        .encoded_len(),
+        Err(DataLayoutError::LengthExceedsCapacity)
+    );
+    for (value, wire) in [
+        (Message::Reserved { items: vec![9] }, &[0, 1, 9, 0][..]),
+        (Message::Batch { items: vec![9] }, &[1, 1, 9][..]),
+        (Message::Empty {}, &[2][..]),
+    ] {
+        assert_eq!(value.encoded_len().unwrap(), wire.len());
+        let end = value.encode_to(out).unwrap().as_ptr();
+        assert_eq!(&out[..wire.len()], wire);
+        let (view, rest) = Message::decode_prefix(out).unwrap();
+        assert_eq!(rest.as_ptr(), end);
+        let payload = match view {
+            MessageView::Empty(args) => args.bytes(),
+            MessageView::Reserved(args) => {
+                let args: MessageReservedView<'_> = args;
+                assert_eq!(args.items(), &[9]);
+                args.bytes()
+            }
+            MessageView::Batch(args) => {
+                let args: MessageBatchView<'_> = args;
+                assert_eq!(args.items(), &[9]);
+                args.bytes()
+            }
+        };
+        assert_eq!(payload, &wire[1..]);
+        assert_eq!(payload.as_ptr(), out[1..].as_ptr());
+    }
+}
+
+#[test]
+fn length_discriminator_keeps_the_inline_payload_at_the_enum_offset() {
+    #[enum_layout(buffer_offset = 7, discriminator = len)]
+    enum Request {
+        #[variable_offset_layout]
+        Indexed { index: u8 },
+    }
+    assert_eq!(RequestIndexed::BUFFER_OFFSET, Some(7));
+    assert_eq!(Request::DATA_LEN, 1);
+    let value = Request::Indexed { index: 42 };
+    assert_eq!(
+        value.encode().unwrap(),
+        RequestIndexed { index: 42 }.encode().unwrap()
+    );
+    let mut bytes = Aligned([0; 8]);
+    let out = &mut bytes.0[7..];
+    value.encode_to(out).unwrap();
+    let RequestView::Indexed(index) = Request::decode(&out[..1]).unwrap();
+    assert_eq!(index.index(), 42);
+    assert_eq!(index.bytes().as_ptr(), out.as_ptr());
+}
+
 #[variable_offset_layout(buffer_offset = any)]
 struct CountedBytes {
     #[flexible = 1]
@@ -331,24 +417,20 @@ fn tagged_payload_finds_the_next_field_and_preserves_the_suffix() {
     );
 }
 
-#[variable_offset_layout(buffer_offset = any)]
-struct SponsoredCloseArgs {
-    validator: Address,
-}
-
-#[variable_offset_layout(buffer_offset = any)]
-struct IndexedStashCloseArgs {
-    escrow_index: u8,
-    user: Address,
-    stash_bump: u8,
-}
-
 #[enum_layout(buffer_offset = any, discriminator = len)]
 enum AsyncShuttleCloseArgs {
     Plain,
     Indexed(IndexedCloseArgs),
-    Sponsored(SponsoredCloseArgs),
-    Stash(IndexedStashCloseArgs),
+    #[fixed_offset_layout]
+    Sponsored {
+        validator: Address,
+    },
+    #[fixed_offset_layout]
+    Stash {
+        escrow_index: u8,
+        user: Address,
+        stash_bump: u8,
+    },
 }
 
 #[test]
@@ -363,8 +445,8 @@ fn close_formats_are_selected_by_exact_payload_length() {
     }
 
     assert_eq!(IndexedCloseArgs::DATA_LEN, 1);
-    assert_eq!(SponsoredCloseArgs::DATA_LEN, 32);
-    assert_eq!(IndexedStashCloseArgs::DATA_LEN, 34);
+    assert_eq!(AsyncShuttleCloseArgsSponsored::DATA_LEN, 32);
+    assert_eq!(AsyncShuttleCloseArgsStash::DATA_LEN, 34);
     assert_eq!(CloseInstruction::DATA_LEN_RANGE, (1, 35));
 
     let key = [42; 32];
@@ -376,17 +458,17 @@ fn close_formats_are_selected_by_exact_payload_length() {
             vec![7],
         ),
         (
-            Close::Sponsored(SponsoredCloseArgs {
+            Close::Sponsored {
                 validator: Address::new_from_array(key),
-            }),
+            },
             key.to_vec(),
         ),
         (
-            Close::Stash(IndexedStashCloseArgs {
+            Close::Stash {
                 escrow_index: 3,
                 user: Address::new_from_array(key),
                 stash_bump: 254,
-            }),
+            },
             stash,
         ),
     ] {
@@ -403,10 +485,10 @@ fn close_formats_are_selected_by_exact_payload_length() {
             (Close::Indexed(_), AsyncShuttleCloseArgsView::Indexed(args)) => {
                 assert_eq!(args.escrow_index(), 7)
             }
-            (Close::Sponsored(_), AsyncShuttleCloseArgsView::Sponsored(args)) => {
+            (Close::Sponsored { .. }, AsyncShuttleCloseArgsView::Sponsored(args)) => {
                 assert_eq!(args.validator().as_ref(), &key)
             }
-            (Close::Stash(_), AsyncShuttleCloseArgsView::Stash(args)) => {
+            (Close::Stash { .. }, AsyncShuttleCloseArgsView::Stash(args)) => {
                 assert_eq!((args.escrow_index(), args.stash_bump()), (3, 254));
                 assert_eq!(args.user().as_ref(), &key);
                 assert_eq!(args.bytes(), payload);
