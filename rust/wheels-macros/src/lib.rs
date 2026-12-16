@@ -446,6 +446,8 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
 /// and discriminator. For `Message::Batch { items }` it generates `MessageBatch`
 /// and `MessageBatchView<'a>`. Match `MessageView::Batch(args)` to call
 /// `args.items()` or borrow the encoded payload with `args.bytes()`.
+/// For a variant named `View`, use a unit or tuple variant such as `View(ViewArgs)`.
+/// An inline payload would take the decoded enum's `<Enum>View` name.
 ///
 /// A tagged enum can also declare `#[remainder] Data(Vec<u8>)` directly on a
 /// variant. Its wire format is `[tag][bytes]`, with no count. Matching

@@ -3,8 +3,8 @@ use crate::{fixed_offset_layout, variable_offset_layout};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{
-    parse::Parser, punctuated::Punctuated, Expr, Fields, Ident, ItemEnum, MetaNameValue, Token,
-    Type,
+    ext::IdentExt, parse::Parser, punctuated::Punctuated, Expr, Fields, Ident, ItemEnum,
+    MetaNameValue, Token, Type,
 };
 
 /// A tag selects a variant before the payload is read. A length selects it
@@ -111,6 +111,12 @@ impl InlinePayload {
                 None => Ok(None),
             };
         };
+        if variant.ident.unraw() == "View" {
+            return Err(syn::Error::new_spanned(
+                &variant.ident,
+                format!("an inline variant named `View` would also generate `{parent}View`. Use `View(ViewArgs)` with a separate payload type"),
+            ));
+        }
         let layout =
             layout.ok_or_else(|| {
                 syn::Error::new_spanned(&variant.ident,
@@ -700,6 +706,20 @@ mod tests {
     #[test]
     fn named_variants_require_one_layout_and_inherit_the_enum_offset() {
         for (variant, expected) in [
+            (
+                quote!(
+                    #[fixed_offset_layout]
+                    View { id: u8 }
+                ),
+                "would also generate `ActionView`",
+            ),
+            (
+                quote!(
+                    #[variable_offset_layout]
+                    r#View { id: u8 }
+                ),
+                "would also generate `ActionView`",
+            ),
             (
                 quote!(Read { byte: u8 }),
                 "choose #[fixed_offset_layout] or #[variable_offset_layout]",
