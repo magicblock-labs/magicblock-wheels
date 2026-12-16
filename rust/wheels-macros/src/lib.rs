@@ -432,6 +432,11 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
 ///
 /// A variant can be a unit or wrap one Wheels layout. Matching the generated
 /// view gives access to the child view, including its original payload bytes.
+/// A tagged enum can also declare `#[remainder] Data(Vec<u8>)` directly on a
+/// variant. Its wire format is `[tag][bytes]`, with no count. Matching
+/// `NameView::Data(bytes)` yields an `&[u8]` borrowed from the exact frame.
+/// An empty vector occupies just the tag byte.
+///
 /// A tagged enum can have up to 256 variants. Append new variants to preserve
 /// previously assigned tags. Inserting or reordering variants can change their tags.
 ///

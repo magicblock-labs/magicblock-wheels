@@ -85,6 +85,16 @@
 /// struct Command { action: Action, nonce: u8 }
 /// ```
 ///
+/// A direct remainder vector also needs an exact frame. Any bytes after its
+/// tag belong to the vector, so the enum cannot read a prefix.
+///
+/// ```compile_fail
+/// use wheels::{enum_layout, layout::PrefixDecodable};
+/// #[enum_layout(buffer_offset = any)]
+/// enum Packet { #[remainder] Data(Vec<u8>) }
+/// let _ = Packet::decode_prefix(&[0, 8, 9]);
+/// ```
+///
 /// A tagged enum starting at offset 0 puts every payload at offset 1.
 /// The `Second` variant below requires offset 2.
 ///

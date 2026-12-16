@@ -220,11 +220,20 @@ fn length_selects_a_variant_before_validating_its_payload() {
     );
 }
 
+#[variable_offset_layout(buffer_offset = any)]
+struct RemainderBytes {
+    #[remainder]
+    data: Vec<u8>,
+}
+
 #[enum_layout(buffer_offset = any, discriminator = tag)]
 enum Framed {
     Idle,
     Close(AsyncShuttleCloseArgs),
     Read(CountedBytes),
+    Raw(RemainderBytes),
+    #[remainder]
+    Data(Vec<u8>),
 }
 
 #[test]
@@ -258,6 +267,45 @@ fn a_tagged_variant_can_use_its_exact_frame() {
         panic!()
     };
     assert_eq!(args.escrow_index(), 2);
+}
+
+#[test]
+fn tagged_variant_reads_its_payloads_remainder_vec() {
+    assert_eq!(RemainderBytes::DATA_LEN_RANGE, (0, usize::MAX));
+    for (data, wire) in [(&[][..], &[3][..]), (&[8, 9], &[3, 8, 9])] {
+        let encoded = Framed::Raw(RemainderBytes {
+            data: data.to_vec(),
+        })
+        .encode()
+        .unwrap();
+        assert_eq!(encoded, wire);
+        let FramedView::Raw(raw) = Framed::decode(wire).unwrap() else {
+            panic!("expected Raw")
+        };
+        assert_eq!(raw.data(), data);
+    }
+}
+
+#[test]
+fn remainder_variant_borrows_the_bytes_after_its_tag() {
+    for (data, wire) in [(&[][..], &[4][..]), (&[8, 9], &[4, 8, 9][..])] {
+        let value = Framed::Data(data.to_vec());
+        assert_eq!(value.encoded_len().unwrap(), wire.len());
+        assert_eq!(value.encode().unwrap(), wire);
+        let mut out = vec![0xff; wire.len() + 1];
+        assert_eq!(value.encode_to(&mut out).unwrap(), &[0xff]);
+        assert_eq!(&out[..wire.len()], wire);
+        assert_eq!(
+            value.encode_to(&mut out[..wire.len() - 1]).unwrap_err(),
+            DataLayoutError::OutputBufferTooSmall
+        );
+
+        let FramedView::Data(bytes) = Framed::decode(wire).unwrap() else {
+            panic!("expected Data")
+        };
+        assert_eq!(bytes, data);
+        assert_eq!(bytes.as_ptr(), wire[1..].as_ptr());
+    }
 }
 
 #[test]
