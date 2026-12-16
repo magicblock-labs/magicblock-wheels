@@ -347,6 +347,12 @@ pub use enum_layout::{
     variant_len_bound as __variant_len_bound,
 };
 
+/// Functions used by the layout macros in their compile-time assertions.
+#[doc(hidden)]
+pub mod __comptime_checks {
+    pub use super::{accepts_offset, enum_layout::check_variant_lengths};
+}
+
 mod extendable_vec;
 mod fixed_capacity_vec;
 mod fixed_slice;
@@ -434,6 +440,16 @@ pub trait DataLayoutKind {
 pub trait LayoutPlacement {
     /// `None` accepts every address. `Some(0..=7)` requires that byte offset.
     const BUFFER_OFFSET: Option<usize>;
+}
+
+/// Returns whether `T` can start at the given byte offset from an eight-byte boundary.
+/// Pass `None` when the parent can place the child at any offset.
+pub const fn accepts_offset<T: LayoutPlacement>(offset: Option<usize>) -> bool {
+    match (T::BUFFER_OFFSET, offset) {
+        (None, _) => true,
+        (Some(required), Some(actual)) => required == actual % 8,
+        (Some(_), None) => false,
+    }
 }
 
 /// A layout with one encoded width. A `#[remainder] Option<T>` child needs a

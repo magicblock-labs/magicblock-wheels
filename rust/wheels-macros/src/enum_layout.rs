@@ -1,4 +1,4 @@
-use crate::common::{strip_field_attr, vec_inner, BufferOffset};
+use crate::common::{comptime_checks, strip_field_attr, vec_inner, BufferOffset};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{
@@ -221,7 +221,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
     let lifetime = (!all_unit).then(|| quote!(<'a>));
 
     let layout_placement = buffer_offset.layout_placement_impl(name);
-    let (allowed_offset, requirement) = match buffer_offset {
+    let (offset, requirement) = match buffer_offset {
         BufferOffset::Any => (
             quote!(::core::option::Option::None),
             "`buffer_offset = any`".to_owned(),
@@ -229,7 +229,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         BufferOffset::Fixed(start) => {
             let offset = (start + header) % 8;
             (
-                quote!(::core::option::Option::None | ::core::option::Option::Some(#offset)),
+                quote!(::core::option::Option::Some(#offset)),
                 format!("`buffer_offset = any` or `buffer_offset = {offset}`"),
             )
         }
@@ -241,9 +241,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         let message = format!("variant `{name}::{id}` requires a payload with {requirement}");
         Some(quote_spanned! {id.span()=>
             #[doc = #doc]
-            const _: () = assert!(::core::matches!(
-                <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET, #allowed_offset
-            ), #message);
+            const _: () = assert!(accepts_offset::<#ty>(#offset), #message);
         })
     });
 
@@ -391,9 +389,10 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
     };
     let len_check = (!tagged).then(|| {
         quote! {
-            const _: () = ::wheels::layout::__check_variant_lengths(&[#(#lengths),*]);
+            const _: () = check_variant_lengths(&[#(#lengths),*]);
         }
     });
+    let checks = comptime_checks(quote!(#(#placement_checks)* #len_check));
     let bounds = if all_unit || (!tagged && variants.len() == 1) {
         let width = lengths.first().cloned().unwrap_or(quote!(#header));
         quote! {
@@ -417,8 +416,7 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         #vis enum #view #lifetime { #(#view_variants,)* }
 
         #layout_placement
-        #(#placement_checks)*
-        #len_check
+        #checks
         impl ::wheels::layout::EnumLayout for #name {}
         impl ::wheels::layout::Encodable for #name {
             fn encoded_len(&self) -> ::core::result::Result<usize, ::wheels::DataLayoutError> {

@@ -1,7 +1,7 @@
 use crate::common::{
-    any_child_placement_assertion, ensure_allow_dead_code, impl_where_clause, is_bool, is_string,
-    option_inner, parse_value_kind, strip_field_attr, usize_lit, vec_inner, AccessMode,
-    BufferOffset, FixedValueKind, MAX_SUPPORTED_VEC_LEN,
+    any_child_placement_assertion, comptime_checks, ensure_allow_dead_code, impl_where_clause,
+    is_bool, is_string, option_inner, parse_value_kind, strip_field_attr, usize_lit, vec_inner,
+    AccessMode, BufferOffset, FixedValueKind, MAX_SUPPORTED_VEC_LEN,
 };
 use proc_macro2::Span;
 use quote::{format_ident, quote};
@@ -530,10 +530,11 @@ pub(crate) fn expand_fixed_offset_layout(
         }
     };
 
+    let checks = comptime_checks(quote!(#(#schema_checks)*));
     Ok(quote! {
         #emitted_input
         #layout_placement
-        #(#schema_checks)*
+        #checks
 
         impl #struct_name {
             #datalen_vars
@@ -1027,7 +1028,7 @@ impl FixedFieldKind {
             #first
             #[doc = #doc]
             const _: () = assert!(
-                <#child as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET.is_none()
+                accepts_offset::<#child>(::core::option::Option::None)
                     || <#child as ::wheels::layout::FixedSizeLayout>::DATA_LEN.is_multiple_of(8),
                 #message
             );
@@ -2047,18 +2048,10 @@ fn nested_offset_assertion(
     let message = format!("field `{field}` places its child at an incompatible buffer offset");
     quote! {
         #[doc = #doc]
-        const _: () = {
-            let required = <#child as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET;
-            let actual = (#base + #payload_offset) % 8;
-            let compatible = {
-                use ::core::option::Option::{None, Some};
-                match required {
-                    Some(offset) => actual == offset,
-                    None => true,
-                }
-            };
-            assert!(compatible, #message);
-        };
+        const _: () = assert!(
+            accepts_offset::<#child>(::core::option::Option::Some(#base + #payload_offset)),
+            #message
+        );
     }
 }
 

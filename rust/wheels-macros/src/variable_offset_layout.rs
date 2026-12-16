@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::{
-    any_child_placement_assertion, ensure_allow_dead_code, impl_where_clause, is_bool, is_string,
-    option_inner, parse_value_kind, strip_field_attr, usize_lit, vec_inner, AccessMode,
-    BufferOffset, FixedValueKind, MAX_SUPPORTED_VEC_LEN,
+    any_child_placement_assertion, comptime_checks, ensure_allow_dead_code, impl_where_clause,
+    is_bool, is_string, option_inner, parse_value_kind, strip_field_attr, usize_lit, vec_inner,
+    AccessMode, BufferOffset, FixedValueKind, MAX_SUPPORTED_VEC_LEN,
 };
 use proc_macro2::Span;
 use quote::{format_ident, quote};
@@ -197,7 +197,7 @@ pub(crate) fn expand_variable_offset_layout(
                     quote! {
                         // Every entry must start at the same required offset as the first.
                         assert!(matches!(<#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN,
-                            Some(width) if width.is_multiple_of(8)), #message);
+                            ::core::option::Option::Some(width) if width.is_multiple_of(8)), #message);
                     }
                 });
             let mut preceding_payloads = Vec::new();
@@ -226,8 +226,7 @@ pub(crate) fn expand_variable_offset_layout(
             schema_checks.push(quote! {
                 #[doc = #doc]
                 const _: () = {
-                    use ::core::option::Option::Some;
-                    if let Some(required) = <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET {
+                    if let ::core::option::Option::Some(required) = <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET {
                         #stride_check
                         assert!(#(required == #child_offsets)&&*, #message);
                         #(assert!(
@@ -421,10 +420,11 @@ pub(crate) fn expand_variable_offset_layout(
         },
     };
 
+    let checks = comptime_checks(quote!(#(#schema_checks)*));
     Ok(quote! {
         #emitted_input
         #layout_placement
-        #(#schema_checks)*
+        #checks
 
         impl #struct_name {
             const __MIN_DATA_LEN: usize = #min_datalen_expr;
