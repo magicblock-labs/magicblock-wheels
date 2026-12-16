@@ -150,7 +150,7 @@ pub(crate) fn expand_fixed_offset_layout(
             pub const #field_offset_const: usize = #field_offset;
         });
         if let FixedFieldKind::Vec { capacity, .. } = &layout {
-            let len_width_const = format_ident!("{field_name}_LEN_WIDTH");
+            let len_width_const = format_ident!("LEN_WIDTH_{field_name}");
             let len_width = capacity.len_width_lit();
             let doc = format!("Byte width of the length header for `{field_ident}`.");
             field_consts.push(quote! {
@@ -158,7 +158,7 @@ pub(crate) fn expand_fixed_offset_layout(
                 pub const #len_width_const: usize = #len_width;
             });
             if let Capacity::Extendable { .. } = capacity {
-                let capacity_width_const = format_ident!("{field_name}_CAPACITY_WIDTH");
+                let capacity_width_const = format_ident!("CAPACITY_WIDTH_{field_name}");
                 let doc = format!("Byte width of the capacity header for `{field_ident}`.");
                 field_consts.push(quote! {
                     #[doc = #doc]

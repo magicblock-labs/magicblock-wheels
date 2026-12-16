@@ -915,8 +915,8 @@ fn trailing_u16_vec_decodes_active_elements_and_spare_capacity() {
     assert_eq!(FixedTrailingVecArgs::MIN_DATA_LEN, 10);
     assert_eq!(FixedTrailingVecArgs::MAX_DATA_LEN, 6 + 4 + 0xFFFF * 2);
     assert_eq!(FixedTrailingVecArgs::OFFSETS, [0, 1, 6]);
-    assert_eq!(FixedTrailingVecArgs::TAIL_LEN_WIDTH, 2);
-    assert_eq!(FixedTrailingVecArgs::TAIL_CAPACITY_WIDTH, 2);
+    assert_eq!(FixedTrailingVecArgs::LEN_WIDTH_TAIL, 2);
+    assert_eq!(FixedTrailingVecArgs::CAPACITY_WIDTH_TAIL, 2);
 
     let mut value = FixedTrailingVecArgs {
         header: 7,
@@ -975,7 +975,7 @@ fn trailing_u16_vec_decodes_active_elements_and_spare_capacity() {
             wheels::layout::decode_extendable_vec_header(
                 bytes,
                 FixedTrailingVecArgs::OFFSET_TAIL,
-                FixedTrailingVecArgs::TAIL_LEN_WIDTH,
+                FixedTrailingVecArgs::LEN_WIDTH_TAIL,
                 size_of::<u16>(),
             ),
             Err(expected)
@@ -1312,8 +1312,8 @@ fn fixed_capacity_length_writes_cross_the_one_byte_boundary() {
         large: Vec<u8>,
     }
 
-    assert_eq!(Record::SMALL_LEN_WIDTH, 1);
-    assert_eq!(Record::LARGE_LEN_WIDTH, 2);
+    assert_eq!(Record::LEN_WIDTH_SMALL, 1);
+    assert_eq!(Record::LEN_WIDTH_LARGE, 2);
 
     let record = Record {
         small: vec![0; 254],
