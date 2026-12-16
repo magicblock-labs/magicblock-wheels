@@ -11,28 +11,27 @@
 ///
 /// #[enum_layout]
 /// enum Action {
-///     #[tag = 1] Stop,
-///     #[tag = 7] Move(Index),
+///     Clear,
+///     Read(Index),
+///     Write(Index),
 /// }
 ///
-/// let bytes = Action::Move(Index { value: 42 }).encode()?;
-/// assert_eq!(bytes, &[7, 42]);
-/// let (action, next) = Action::decode_prefix(&[7, 42, 9])?;
-/// let ActionView::Move(index) = action else { panic!("expected Move") };
-/// assert_eq!(index.bytes(), &[42]);
+/// assert_eq!(Action::Clear.encode()?, &[0]);
+/// assert_eq!(Action::Read(Index { value: 7 }).encode()?, &[1, 7]);
+/// assert_eq!(Action::Write(Index { value: 7 }).encode()?, &[2, 7]);
+/// let (action, next) = Action::decode_prefix(&[1, 7, 9])?;
+/// let ActionView::Read(index) = action else { panic!("expected Read") };
+/// assert_eq!(index.bytes(), &[7]);
 /// assert_eq!(next, &[9]);
 /// # Ok::<(), wheels::DataLayoutError>(())
 /// ```
 ///
-/// Each tagged variant needs its own wire ID.
+/// Appending a variant preserves earlier wire tags. Explicit tags are unsupported.
 ///
 /// ```compile_fail
 /// use wheels::enum_layout;
 /// #[enum_layout]
-/// enum Action {
-///     #[tag = 7] Read,
-///     #[tag = 7] Write,
-/// }
+/// enum Action { #[tag = 7] Read }
 /// ```
 ///
 /// Length-based formats require a distinct fixed size for each payload.
@@ -72,6 +71,20 @@
 /// struct Command { lookup: Lookup, nonce: u8 }
 /// ```
 ///
+/// A tagged enum that wraps an exact-only child also needs an exact frame.
+/// A following field would leave the child's boundary ambiguous.
+///
+/// ```compile_fail,E0277
+/// # extern crate alloc;
+/// use wheels::{enum_layout, variable_offset_layout};
+/// #[enum_layout(discriminator = len)]
+/// enum Close { Plain }
+/// #[enum_layout]
+/// enum Action { Idle, Close(Close) }
+/// #[variable_offset_layout(buffer_offset = any)]
+/// struct Command { action: Action, nonce: u8 }
+/// ```
+///
 /// All variants must be decodable at the same enum start address.
 ///
 /// ```compile_fail,E0080
@@ -82,7 +95,7 @@
 /// #[variable_offset_layout(buffer_offset = 2)]
 /// struct Two { value: u8 }
 /// #[enum_layout]
-/// enum Action { #[tag = 1] First(One), #[tag = 2] Second(Two) }
+/// enum Action { First(One), Second(Two) }
 /// ```
 pub trait EnumLayout:
     super::Encodable + super::Decodable + super::LayoutBounds + super::LayoutPlacement
@@ -139,4 +152,55 @@ pub const fn variant_len_bound(lengths: &[usize], minimum: bool) -> usize {
         i += 1;
     }
     bound
+}
+
+/// Compile-time framing used by the enum macro. The macro names each concrete
+/// payload, so Rust can select its inherent prefix reader when one exists.
+/// Otherwise the trait method below reads the payload as an exact frame.
+#[doc(hidden)]
+pub mod decode {
+    use crate::{
+        layout::{Decodable, PrefixDecodable},
+        DataLayoutError,
+    };
+
+    pub struct Payload<T>(core::marker::PhantomData<T>);
+
+    impl<T: PrefixDecodable> Payload<T> {
+        pub const SELF_DELIMITING: bool = true;
+
+        #[inline]
+        pub fn read(bytes: &[u8]) -> Result<(T::View<'_>, &[u8]), DataLayoutError> {
+            T::decode_prefix(bytes)
+        }
+    }
+
+    pub trait ExactPayload<T: Decodable> {
+        const SELF_DELIMITING: bool = false;
+
+        #[inline]
+        fn read(bytes: &[u8]) -> Result<(T::View<'_>, &[u8]), DataLayoutError> {
+            Ok((T::decode(bytes)?, &bytes[bytes.len()..]))
+        }
+    }
+
+    impl<T: Decodable> ExactPayload<T> for Payload<T> {}
+
+    /// Identifies the enum and whether all its payloads can read a prefix.
+    pub struct Decoder<T, const SELF_DELIMITING: bool>(core::marker::PhantomData<T>);
+
+    pub trait Tagged {
+        type Decoder;
+        type View<'a>;
+        fn read(bytes: &[u8]) -> Result<(Self::View<'_>, &[u8]), DataLayoutError>;
+    }
+
+    impl<T: Tagged<Decoder = Decoder<T, true>>> PrefixDecodable for T {
+        type View<'a> = T::View<'a>;
+
+        #[inline]
+        fn decode_prefix(bytes: &[u8]) -> Result<(Self::View<'_>, &[u8]), DataLayoutError> {
+            T::read(bytes)
+        }
+    }
 }

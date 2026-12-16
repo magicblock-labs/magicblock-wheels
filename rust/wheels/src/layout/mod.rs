@@ -52,7 +52,7 @@
 //!     and why the macro rejects ambiguous option-size combinations.
 //!
 //! - Use [`#[enum_layout]`](crate::enum_layout) when the bytes represent **one of several variants**.
-//!   - Use the default one-byte tag for new formats. Each variant has an explicit, stable ID.
+//!   - Use the default one-byte tag for new formats. Tags start at zero in declaration order. Append variants to preserve existing IDs.
 //!   - Use `discriminator = len` for formats where each variant already has a distinct fixed payload length.
 //!   - In a variable-offset struct, a self-delimiting enum can precede other fields. Mark a final
 //!     exact-length enum field `#[remainder]` so the parent supplies its boundary.
@@ -342,8 +342,8 @@ mod enum_layout;
 pub use enum_layout::EnumLayout;
 #[doc(hidden)]
 pub use enum_layout::{
-    check_variant_lengths as __check_variant_lengths, enum_buffer_offset as __enum_buffer_offset,
-    variant_len_bound as __variant_len_bound,
+    check_variant_lengths as __check_variant_lengths, decode as __enum_decode,
+    enum_buffer_offset as __enum_buffer_offset, variant_len_bound as __variant_len_bound,
 };
 
 mod extendable_vec;

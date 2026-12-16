@@ -427,14 +427,17 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
 ///
 /// | Declaration | Bytes | How to choose |
 /// |---|---|---|
-/// | `#[enum_layout]` or `#[enum_layout(discriminator = tag)]` | `[tag][payload]` | Use for new formats. Assign each variant a distinct `#[tag = N]` in `0..=255`. Two variants may wrap the same layout. |
+/// | `#[enum_layout]` or `#[enum_layout(discriminator = tag)]` | `[tag][payload]` | Use for new formats. Variants receive tags in declaration order, starting at `0`. Two variants may wrap the same layout. |
 /// | `#[enum_layout(discriminator = len)]` | `[payload]` | Use when the caller supplies an exact frame and each variant has a distinct fixed encoded length. A unit variant occupies zero bytes. |
 ///
 /// A variant can be a unit or wrap one Wheels layout. Matching the generated
 /// view gives access to the child view, including its original payload bytes.
-/// A tagged child normally implements `PrefixDecodable`. Mark a variant with
-/// `#[remainder]` when its child needs an exact slice. The entire tagged enum
-/// then uses exact decoding. Payloads with numeric buffer offsets must agree
+/// A tagged enum can have up to 256 variants. Append new variants to preserve
+/// previously assigned tags. Inserting or reordering variants can change their tags.
+///
+/// A tagged enum implements `PrefixDecodable` when every child can supply its
+/// own boundary. A variant wrapping an exact-only layout uses the rest of the
+/// enum's exact frame automatically. Payloads with numeric buffer offsets must agree
 /// on the start of the enum, accounting for the tag byte.
 ///
 /// In a variable-offset struct, a self-delimiting enum field can appear before
@@ -444,12 +447,10 @@ pub fn variable_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStre
 /// ```ignore
 /// #[enum_layout]
 /// enum Action {
-///     #[tag = 1]
 ///     Stop,
-///     #[tag = 7]
 ///     Move(MoveArgs),
 /// }
-/// let (action, next) = Action::decode_prefix(&[7, 42, 9])?;
+/// let (action, next) = Action::decode_prefix(&[1, 42, 9])?;
 /// if let ActionView::Move(args) = action {
 ///     assert_eq!(args.bytes(), &[42]);
 /// }

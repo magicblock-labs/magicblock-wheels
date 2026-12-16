@@ -1,8 +1,6 @@
-use std::collections::BTreeSet;
-
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{Expr, ExprLit, Fields, Ident, ItemEnum, Lit, Type};
+use syn::{Expr, Fields, Ident, ItemEnum, Type};
 
 /// A tag selects a variant before the payload is read. A length selects it
 /// only after the caller supplies the complete payload.
@@ -43,12 +41,11 @@ struct Variant<'a> {
     name: &'a Ident,
     payload: Option<&'a Type>,
     tag: Option<u8>,
-    remainder: bool,
     docs: Vec<&'a syn::Attribute>,
 }
 
 impl<'a> Variant<'a> {
-    fn parse(variant: &'a syn::Variant, discriminator: Discriminator) -> syn::Result<Self> {
+    fn parse(variant: &'a syn::Variant, tag: Option<u8>) -> syn::Result<Self> {
         let payload = match &variant.fields {
             Fields::Unit => None,
             Fields::Unnamed(fields) if fields.unnamed.len() == 1 => Some(&fields.unnamed[0].ty),
@@ -62,39 +59,20 @@ impl<'a> Variant<'a> {
         if let Some((_, expr)) = &variant.discriminant {
             return Err(syn::Error::new_spanned(
                 expr,
-                "use #[tag = N] to assign a wire tag",
+                "enum_layout does not support explicit variant discriminants",
             ));
         }
-        let mut tag = None;
-        let mut remainder = false;
         for attr in &variant.attrs {
             if attr.path().is_ident("tag") {
-                if discriminator == Discriminator::Len || tag.is_some() {
-                    return Err(syn::Error::new_spanned(
-                        attr,
-                        "only one #[tag = N] is allowed, on a tagged variant",
-                    ));
-                }
-                let Expr::Lit(ExprLit {
-                    lit: Lit::Int(value),
-                    ..
-                }) = &attr.meta.require_name_value()?.value
-                else {
-                    return Err(syn::Error::new_spanned(
-                        attr,
-                        "expected #[tag = N] with an integer in 0..=255",
-                    ));
-                };
-                tag = Some(value.base10_parse::<u8>()?);
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "wire tags are assigned in declaration order",
+                ));
             } else if attr.path().is_ident("remainder") {
-                attr.meta.require_path_only()?;
-                if discriminator == Discriminator::Len || payload.is_none() || remainder {
-                    return Err(syn::Error::new_spanned(
-                        attr,
-                        "use #[remainder] once on a tagged variant with a payload",
-                    ));
-                }
-                remainder = true;
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "a variant inherits its payload layout's framing. Remove #[remainder]",
+                ));
             } else if attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr") {
                 return Err(syn::Error::new_spanned(
                     attr,
@@ -102,17 +80,10 @@ impl<'a> Variant<'a> {
                 ));
             }
         }
-        if discriminator == Discriminator::Tag && tag.is_none() {
-            return Err(syn::Error::new_spanned(
-                &variant.ident,
-                "assign a stable one-byte wire ID with #[tag = N]",
-            ));
-        }
         Ok(Self {
             name: &variant.ident,
             payload,
             tag,
-            remainder,
             docs: variant
                 .attrs
                 .iter()
@@ -121,26 +92,18 @@ impl<'a> Variant<'a> {
         })
     }
 
-    fn decode(&self, view: &Ident, prefix: bool) -> TokenStream {
+    fn decode(&self, view: &Ident) -> TokenStream {
         let id = self.name;
-        match (prefix, self.payload) {
-            (true, Some(ty)) => quote! {
-                let (value, remaining) = <#ty as ::wheels::layout::PrefixDecodable>::decode_prefix(payload)?;
+        match (self.tag, self.payload) {
+            (Some(_), Some(ty)) => quote! {
+                let (value, remaining) = ::wheels::layout::__enum_decode::Payload::<#ty>::read(payload)?;
                 Ok((#view::#id(value), remaining))
             },
-            (true, None) => quote!(Ok((#view::#id, payload))),
-            (false, Some(ty)) if self.tag.is_some() && !self.remainder => quote! {
-                let (value, remaining) = <#ty as ::wheels::layout::PrefixDecodable>::decode_prefix(payload)?;
-                if !remaining.is_empty() { return Err(::wheels::DataLayoutError::InvalidDataLength); }
-                Ok(#view::#id(value))
-            },
-            (false, Some(ty)) => {
+            (Some(_), None) => quote!(Ok((#view::#id, payload))),
+            (None, Some(ty)) => {
                 quote!(<#ty as ::wheels::layout::Decodable>::decode(payload).map(#view::#id))
             }
-            (false, None) if self.tag.is_some() => quote! {
-                if payload.is_empty() { Ok(#view::#id) } else { Err(::wheels::DataLayoutError::InvalidDataLength) }
-            },
-            (false, None) => quote!(Ok(#view::#id)),
+            (None, None) => quote!(Ok(#view::#id)),
         }
     }
 }
@@ -160,38 +123,32 @@ pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStr
             "enum_layout requires at least one variant",
         ));
     }
-    let mut tags = BTreeSet::new();
+    let tagged = discriminator == Discriminator::Tag;
     let variants = input
         .variants
         .iter()
-        .map(|variant| {
-            let parsed = Variant::parse(variant, discriminator)?;
-            if let Some(tag) = parsed.tag {
-                if !tags.insert(tag) {
-                    return Err(syn::Error::new_spanned(
+        .enumerate()
+        .map(|(index, variant)| {
+            let tag = if tagged {
+                Some(u8::try_from(index).map_err(|_| {
+                    syn::Error::new_spanned(
                         &variant.ident,
-                        format!("duplicate enum wire tag {tag}"),
-                    ));
-                }
-            }
-            Ok(parsed)
+                        "a one-byte tag supports at most 256 variants",
+                    )
+                })?)
+            } else {
+                None
+            };
+            Variant::parse(variant, tag)
         })
         .collect::<syn::Result<Vec<_>>>()?;
 
     let name = &input.ident;
     let view = format_ident!("{}View", name);
     let vis = &input.vis;
-    let tagged = discriminator == Discriminator::Tag;
-    let prefix = tagged && !variants.iter().any(|v| v.remainder);
     let header = usize::from(tagged);
     let payloads: Vec<_> = variants.iter().filter_map(|v| v.payload).collect();
     let lifetime = (!payloads.is_empty()).then(|| quote!(<'a>));
-    let mut owned = input.clone();
-    for variant in &mut owned.variants {
-        variant
-            .attrs
-            .retain(|a| !a.path().is_ident("tag") && !a.path().is_ident("remainder"));
-    }
 
     let mut view_variants = Vec::new();
     let mut encoded_lens = Vec::new();
@@ -245,12 +202,12 @@ pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStr
             lengths.push(len.clone());
             len
         };
-        let decode = variant.decode(&view, prefix);
+        let decode = variant.decode(&view);
         decoders.push(quote!(#key => { #decode }));
     }
     let dispatch = if tagged {
-        let unknown =
-            (tags.len() < 256).then(|| quote!(_ => Err(::wheels::DataLayoutError::InvalidEnumTag)));
+        let unknown = (variants.len() < 256)
+            .then(|| quote!(_ => Err(::wheels::DataLayoutError::InvalidEnumTag)));
         quote! {
             let (&tag, payload) = bytes.split_first().ok_or(::wheels::DataLayoutError::TruncatedPayload)?;
             match tag { #(#decoders,)* #unknown }
@@ -268,16 +225,41 @@ pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStr
             }
         }
     };
-    let decoder = if prefix {
+    let decoder = if tagged {
         quote! {
-            impl ::wheels::layout::PrefixDecodable for #name {
+            impl ::wheels::layout::__enum_decode::Tagged for #name {
+                type Decoder = ::wheels::layout::__enum_decode::Decoder<Self, {
+                    #[allow(unused_imports)]
+                    use ::wheels::layout::__enum_decode::ExactPayload as _;
+                    true #(&& ::wheels::layout::__enum_decode::Payload::<#payloads>::SELF_DELIMITING)*
+                }>;
                 type View<'a> = #view #lifetime;
-                fn decode_prefix<'a>(
+                fn read<'a>(
                     bytes: &'a [u8],
                 ) -> ::core::result::Result<(#view #lifetime, &'a [u8]), ::wheels::DataLayoutError> {
+                    #[allow(unused_imports)]
+                    use ::wheels::layout::__enum_decode::ExactPayload as _;
                     use ::core::result::Result::{Err, Ok};
                     #check_offset
                     #dispatch
+                }
+            }
+
+            // A prefix-decodable enum already gets Decodable from the blanket impl.
+            // Supply exact decoding here only when a payload needs the whole frame.
+            impl<__WheelsLayout> ::wheels::layout::Decodable for #name
+            where
+                #name: ::wheels::layout::__enum_decode::Tagged<
+                    Decoder = ::wheels::layout::__enum_decode::Decoder<__WheelsLayout, false>,
+                >,
+            {
+                type View<'a> = #view #lifetime;
+                fn decode<'a>(bytes: &'a [u8]) -> ::core::result::Result<#view #lifetime, ::wheels::DataLayoutError> {
+                    let (value, rest) = <Self as ::wheels::layout::__enum_decode::Tagged>::read(bytes)?;
+                    if !rest.is_empty() {
+                        return ::core::result::Result::Err(::wheels::DataLayoutError::InvalidDataLength);
+                    }
+                    ::core::result::Result::Ok(value)
                 }
             }
         }
@@ -316,7 +298,7 @@ pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStr
     };
     let view_doc = format!("Borrowed variants returned when decoding [`{name}`]. Each payload view refers to the original input.");
     Ok(quote! {
-        #owned
+        #input
         #[doc = #view_doc]
         #[derive(::core::fmt::Debug)]
         #vis enum #view #lifetime { #(#view_variants,)* }
@@ -346,4 +328,28 @@ pub(crate) fn expand(attr: TokenStream, input: ItemEnum) -> syn::Result<TokenStr
         #bounds
         #decoder
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_byte_tags_allow_256_variants() {
+        let mut input: ItemEnum = syn::parse_quote!(
+            enum Action {}
+        );
+        for i in 0..=u8::MAX {
+            let name = format_ident!("V{i}");
+            input.variants.push(syn::parse_quote!(#name));
+        }
+        expand(TokenStream::new(), input.clone()).unwrap();
+
+        input.variants.push(syn::parse_quote!(OneTooMany));
+        let err = expand(TokenStream::new(), input).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "a one-byte tag supports at most 256 variants"
+        );
+    }
 }

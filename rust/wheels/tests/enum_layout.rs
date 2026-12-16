@@ -115,11 +115,8 @@ struct CountedBytes {
 
 #[enum_layout]
 enum Action {
-    #[tag = 17]
-    Write(CountedBytes),
-    #[tag = 3]
     Clear,
-    #[tag = 231]
+    Write(CountedBytes),
     Append(CountedBytes),
 }
 
@@ -136,10 +133,10 @@ fn tagged_payload_finds_the_next_field_and_preserves_the_suffix() {
     for (action, wire) in [
         (
             Action::Write(CountedBytes { data: vec![8, 9] }),
-            vec![17, 2, 8, 9],
+            vec![1, 2, 8, 9],
         ),
-        (Action::Clear, vec![3]),
-        (Action::Append(CountedBytes { data: vec![] }), vec![231, 0]),
+        (Action::Clear, vec![0]),
+        (Action::Append(CountedBytes { data: vec![] }), vec![2, 0]),
     ] {
         let mut out = vec![0xba; wire.len() + 1];
         assert_eq!(action.encode_to(&mut out).unwrap(), &[0xba]);
@@ -162,9 +159,9 @@ fn tagged_payload_finds_the_next_field_and_preserves_the_suffix() {
         assert_eq!(view.flags(), Some(1));
         assert_eq!(view.nonce(), 513);
         match (wire[0], view.action()) {
-            (17, ActionView::Write(args)) => assert_eq!(args.data(), &[8, 9]),
-            (3, ActionView::Clear) => {}
-            (231, ActionView::Append(args)) => assert!(args.data().is_empty()),
+            (1, ActionView::Write(args)) => assert_eq!(args.data(), &[8, 9]),
+            (0, ActionView::Clear) => {}
+            (2, ActionView::Append(args)) => assert!(args.data().is_empty()),
             _ => panic!("wrong action variant"),
         }
     }
@@ -173,11 +170,11 @@ fn tagged_payload_finds_the_next_field_and_preserves_the_suffix() {
         DataLayoutError::TruncatedPayload
     );
     assert_eq!(
-        Action::decode(&[0]).unwrap_err(),
+        Action::decode(&[3]).unwrap_err(),
         DataLayoutError::InvalidEnumTag
     );
     assert_eq!(
-        Action::decode(&[17, 2, 8]).unwrap_err(),
+        Action::decode(&[1, 2, 8]).unwrap_err(),
         CountedBytes::decode(&[2, 8]).unwrap_err()
     );
 }
@@ -211,11 +208,9 @@ fn length_selects_a_variant_before_validating_its_payload() {
 
 #[enum_layout(discriminator = tag)]
 enum Framed {
-    #[tag = 4]
-    #[remainder]
-    Close(AsyncShuttleCloseArgs),
-    #[tag = 0]
     Idle,
+    Close(AsyncShuttleCloseArgs),
+    Read(CountedBytes),
 }
 
 #[test]
@@ -225,12 +220,24 @@ fn a_tagged_variant_can_use_its_exact_frame() {
         Framed::decode(&[0, 7]),
         Err(DataLayoutError::InvalidDataLength)
     ));
+    let counted = Framed::Read(CountedBytes { data: vec![8] })
+        .encode()
+        .unwrap();
+    assert_eq!(counted, &[2, 1, 8]);
+    let FramedView::Read(read) = Framed::decode(&counted).unwrap() else {
+        panic!("expected Read")
+    };
+    assert_eq!(read.data(), &[8]);
+    assert_eq!(
+        Framed::decode(&[2, 1, 8, 9]).unwrap_err(),
+        DataLayoutError::InvalidDataLength
+    );
     let bytes = Framed::Close(AsyncShuttleCloseArgs::Indexed(IndexedCloseArgs {
         escrow_index: 2,
     }))
     .encode()
     .unwrap();
-    assert_eq!(bytes, &[4, 2]);
+    assert_eq!(bytes, &[1, 2]);
     let FramedView::Close(AsyncShuttleCloseArgsView::Indexed(args)) =
         Framed::decode(&bytes).unwrap()
     else {
@@ -239,11 +246,44 @@ fn a_tagged_variant_can_use_its_exact_frame() {
     assert_eq!(args.escrow_index(), 2);
 }
 
+#[test]
+fn nested_tagged_enums_inherit_their_payload_boundaries() {
+    #[enum_layout]
+    enum BatchAction {
+        Run(Action),
+    }
+    #[enum_layout]
+    enum BatchClose {
+        Run(Framed),
+    }
+
+    let (BatchActionView::Run(ActionView::Clear), suffix) =
+        BatchAction::decode_prefix(&[0, 0, 85]).unwrap()
+    else {
+        panic!("expected Clear")
+    };
+    assert_eq!(suffix, &[85]);
+    assert_eq!(BatchAction::Run(Action::Clear).encode().unwrap(), &[0, 0]);
+
+    let bytes = BatchClose::Run(Framed::Close(AsyncShuttleCloseArgs::Plain))
+        .encode()
+        .unwrap();
+    assert_eq!(bytes, &[0, 1]);
+    assert!(matches!(
+        BatchClose::decode(&bytes),
+        Ok(BatchCloseView::Run(FramedView::Close(
+            AsyncShuttleCloseArgsView::Plain
+        )))
+    ));
+    assert_eq!(
+        BatchClose::decode(&[0, 1, 7, 8]).unwrap_err(),
+        DataLayoutError::InvalidDataLength
+    );
+}
+
 #[enum_layout]
 enum Switch {
-    #[tag = 7]
     On,
-    #[tag = 5]
     Off,
 }
 
@@ -251,7 +291,7 @@ enum Switch {
 fn unit_variants_use_one_byte() {
     assert_eq!(Switch::DATA_LEN, 1);
     assert_eq!(Switch::FIXED_DATA_LEN, Some(1));
-    assert_eq!(Switch::On.encode().unwrap(), &[7]);
+    assert_eq!(Switch::On.encode().unwrap(), &[0]);
     assert!(matches!(
         Switch::decode(&Switch::Off.encode().unwrap()),
         Ok(SwitchView::Off)
@@ -269,7 +309,6 @@ struct AtTwo {
 
 #[enum_layout]
 enum Positioned {
-    #[tag = 1]
     Value(AtTwo),
 }
 
@@ -284,7 +323,7 @@ fn child_placement_accounts_for_the_tag() {
     #[repr(align(8))]
     struct Aligned([u8; 4]);
     assert_eq!(Positioned::BUFFER_OFFSET, Some(1));
-    let bytes = Aligned([0, 1, 42, 0]);
+    let bytes = Aligned([0, 0, 42, 0]);
     let view = AlignedCommand::decode(&bytes.0[..3]).unwrap();
     let PositionedView::Value(args) = view.action();
     assert_eq!(args.value(), 42);
