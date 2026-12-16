@@ -44,6 +44,34 @@ fn unit_variants_use_one_byte() {
 }
 
 #[test]
+fn length_discriminator_uses_the_width_of_a_struct_wrapping_an_enum() {
+    #[variable_offset_layout(buffer_offset = 0)]
+    struct Header {
+        state: Switch,
+    }
+
+    #[enum_layout(buffer_offset = 0, discriminator = len)]
+    enum Frame {
+        Empty,
+        WithHeader(Header),
+    }
+
+    assert_eq!(Header::DATA_LEN_RANGE, (1, 1));
+    assert_eq!(Header::FIXED_DATA_LEN, Some(1));
+    assert_eq!(Frame::FIXED_DATA_LEN, None);
+    let mut bytes = Aligned([0; 1]);
+    assert_eq!(Frame::Empty.encode().unwrap(), []);
+    assert!(matches!(Frame::decode(&bytes.0[..0]), Ok(FrameView::Empty)));
+    let frame = Frame::WithHeader(Header { state: Switch::Off });
+    assert!(frame.encode_to(&mut bytes.0).unwrap().is_empty());
+    assert_eq!(bytes.0, [1]);
+    let FrameView::WithHeader(header) = Frame::decode(&bytes.0).unwrap() else {
+        panic!("expected WithHeader")
+    };
+    assert!(matches!(header.state(), Switch::Off));
+}
+
+#[test]
 fn unit_enum_preserves_the_alignment_of_a_following_vector() {
     #[variable_offset_layout(buffer_offset = 7)]
     struct Record {

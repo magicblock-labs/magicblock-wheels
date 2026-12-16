@@ -465,9 +465,6 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
             impl ::wheels::layout::LayoutBounds for #name {
                 const MIN_DATA_LEN: usize = #min;
                 const MAX_DATA_LEN: usize = #max;
-                const FIXED_DATA_LEN: ::core::option::Option<usize> = if Self::MIN_DATA_LEN == Self::MAX_DATA_LEN {
-                    ::core::option::Option::Some(Self::MIN_DATA_LEN)
-                } else { ::core::option::Option::None };
             }
         }
     };

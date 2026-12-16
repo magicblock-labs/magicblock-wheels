@@ -499,7 +499,12 @@ pub trait LayoutBounds {
     const MAX_DATA_LEN: usize;
 
     /// The encoded width in bytes when every value has the same width.
-    const FIXED_DATA_LEN: Option<usize> = None;
+    /// Equal minimum and maximum lengths establish that width at compile time.
+    const FIXED_DATA_LEN: Option<usize> = if Self::MIN_DATA_LEN == Self::MAX_DATA_LEN {
+        Some(Self::MIN_DATA_LEN)
+    } else {
+        None
+    };
 }
 
 impl<T> LayoutBounds for T
@@ -508,7 +513,6 @@ where
 {
     const MIN_DATA_LEN: usize = T::DATA_LEN;
     const MAX_DATA_LEN: usize = T::DATA_LEN;
-    const FIXED_DATA_LEN: Option<usize> = Some(T::DATA_LEN);
 }
 
 pub trait Encodable {
