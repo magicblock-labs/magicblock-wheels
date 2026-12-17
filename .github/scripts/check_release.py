@@ -11,18 +11,19 @@ from pathlib import Path
 def parse_release_ref(ref):
     number = r"(?:0|[1-9][0-9]*)"
     match = re.fullmatch(
-        rf"refs/(?:heads/release/|tags/)(rust|npm)-v"
+        rf"refs/(?:heads/release/|tags/)wheels-(rs|ts)-v"
         rf"({number}\.{number}\.{number}(?:-(alpha|beta|rc)\.{number})?)",
         ref,
     )
     if not match:
         raise SystemExit(
-            f"Invalid release ref {ref!r}. Expected a branch like release/rust-v1.2.3 "
-            "or a tag like npm-v1.2.3-rc.1"
+            f"Invalid release ref {ref!r}. Expected a branch like release/wheels-rs-v1.2.3 "
+            "or a tag like wheels-ts-v1.2.3-rc.1"
         )
-    ecosystem, version, channel = match.groups()
+    language, version, channel = match.groups()
+    publisher = "rust" if language == "rs" else "npm"
     # Omitting --tag lets npm reject a stable release that would move latest backwards.
-    return ecosystem, version, channel or ""
+    return publisher, version, channel or ""
 
 
 def check_manifests(ecosystem, version):

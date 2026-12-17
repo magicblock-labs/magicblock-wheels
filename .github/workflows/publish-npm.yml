@@ -2,8 +2,8 @@ name: Release npm package
 
 on:
   push:
-    branches: ['release/npm-v*']
-    tags: ['npm-v*']
+    branches: ['release/wheels-ts-v*']
+    tags: ['wheels-ts-v*']
 
 permissions:
   contents: read

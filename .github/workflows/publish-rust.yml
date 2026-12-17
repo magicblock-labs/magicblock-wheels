@@ -2,8 +2,8 @@ name: Release Rust crates
 
 on:
   push:
-    branches: ['release/rust-v*']
-    tags: ['rust-v*']
+    branches: ['release/wheels-rs-v*']
+    tags: ['wheels-rs-v*']
 
 permissions:
   contents: read

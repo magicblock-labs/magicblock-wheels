@@ -11,7 +11,7 @@ from check_release import check_tag, parse_release_ref
 
 class ReleaseRefTests(unittest.TestCase):
     def test_registry_versions_and_channels(self):
-        for ecosystem in ("rust", "npm"):
+        for product, publisher in (("wheels-rs", "rust"), ("wheels-ts", "npm")):
             for prefix in ("refs/heads/release/", "refs/tags/"):
                 for suffix, version, channel in (
                     ("", "0.4.0", ""),
@@ -19,29 +19,33 @@ class ReleaseRefTests(unittest.TestCase):
                     ("-beta.2", "0.4.0-beta.2", "beta"),
                     ("-rc.10", "0.4.0-rc.10", "rc"),
                 ):
-                    ref = f"{prefix}{ecosystem}-v0.4.0{suffix}"
+                    ref = f"{prefix}{product}-v0.4.0{suffix}"
                     with self.subTest(ref=ref):
-                        self.assertEqual(parse_release_ref(ref), (ecosystem, version, channel))
+                        self.assertEqual(parse_release_ref(ref), (publisher, version, channel))
 
     def test_unrelated_and_malformed_refs(self):
         for ref in (
+            "refs/tags/rust-v0.4.0",
+            "refs/tags/npm-v0.4.0",
+            "refs/heads/release/rust-v0.4.0",
+            "refs/heads/release/npm-v0.4.0",
             "refs/tags/v0.4.0",
             "refs/tags/python-v0.4.0",
-            "refs/tags/npm-v0.4.0/rc.1",
-            "refs/tags/rust-v0.4.0.alpha.1",
-            "refs/heads/release/npm-v0.4.0.rc.1",
+            "refs/tags/wheels-ts-v0.4.0/rc.1",
+            "refs/tags/wheels-rs-v0.4.0.alpha.1",
+            "refs/heads/release/wheels-ts-v0.4.0.rc.1",
             "refs/heads/release/python-v0.4.0",
             "refs/heads/release",
-            "refs/heads/rust-v0.4.0",
-            "refs/tags/rust-v0.4",
-            "refs/tags/rust-v0.4.0-alpha",
-            "refs/tags/rust-v0.4.0-rc.01",
+            "refs/heads/wheels-rs-v0.4.0",
+            "refs/tags/wheels-rs-v0.4",
+            "refs/tags/wheels-rs-v0.4.0-alpha",
+            "refs/tags/wheels-rs-v0.4.0-rc.01",
         ):
             with self.subTest(ref=ref), self.assertRaises(SystemExit):
                 parse_release_ref(ref)
 
     def test_only_new_tags_on_master_can_publish(self):
-        ref = "refs/tags/npm-v0.4.0-beta.1"
+        ref = "refs/tags/wheels-ts-v0.4.0-beta.1"
         with self.assertRaisesRegex(SystemExit, "Cannot move"):
             check_tag(ref, {"created": False})
         with patch("check_release.subprocess.run") as git:
@@ -63,6 +67,8 @@ class ReleaseRefTests(unittest.TestCase):
             git("config", "user.name", "CI")
             git("config", "user.email", "ci@example.org")
             git("config", "commit.gpgSign", "false")
+            rust_manifest = repo / "Cargo.toml"
+            rust_manifest.write_text('[workspace.package]\nversion = "0.3.0"\n')
             manifest = repo / "ts/package.json"
             manifest.parent.mkdir()
             package = {"name": "@magicblock-labs/wheels", "version": "0.3.0", "license": "MIT"}
@@ -75,9 +81,10 @@ class ReleaseRefTests(unittest.TestCase):
 
             for branch, base, succeeds in (
                 ("feature/layout", "HEAD", True),
-                ("releases/npm-v0.4.0-rc.1", "HEAD^", False),
-                ("release/npm-v0.4.0", "HEAD^", False),
-                ("release/npm-v0.4.0-rc.1", "HEAD^", True),
+                ("release/npm-v0.4.0-rc.1", "HEAD^", False),
+                ("releases/wheels-ts-v0.4.0-rc.1", "HEAD^", False),
+                ("release/wheels-ts-v0.4.0", "HEAD^", False),
+                ("release/wheels-ts-v0.4.0-rc.1", "HEAD^", True),
             ):
                 with self.subTest(branch=branch):
                     result = subprocess.run(
@@ -85,3 +92,13 @@ class ReleaseRefTests(unittest.TestCase):
                         cwd=repo, capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+
+            # Both versions now match. The changed manifest determines the release branch.
+            rust_manifest.write_text('[workspace.package]\nversion = "0.4.0-rc.1"\n')
+            git("commit", "-qam", "Bump Rust")
+            result = subprocess.run(
+                [sys.executable, "-B", checker, "release/wheels-ts-v0.4.0-rc.1", "HEAD^"],
+                cwd=repo, capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Use branch release/wheels-rs-v0.4.0-rc.1", result.stderr)

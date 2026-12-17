@@ -4,8 +4,8 @@ name: Reject unknown release names
 # else in the release namespace, including names with extra path segments.
 on:
   push:
-    branches: ['release', 'release/**', '!release/rust-v*', '!release/npm-v*']
-    tags: ['**', '!rust-v*', '!npm-v*']
+    branches: ['release', 'release/**', '!release/wheels-rs-v*', '!release/wheels-ts-v*']
+    tags: ['**', '!wheels-rs-v*', '!wheels-ts-v*']
 
 permissions: {}
 
@@ -17,5 +17,5 @@ jobs:
       - name: Report the invalid branch or tag
         run: |
           echo "Invalid release ref: $GITHUB_REF" >&2
-          echo "Use a branch such as release/rust-v1.2.3 or release/npm-v1.2.3-rc.1. Drop release/ for the tag." >&2
+          echo "Use a branch such as release/wheels-rs-v1.2.3 or release/wheels-ts-v1.2.3-rc.1. Drop release/ for the tag." >&2
           exit 1
