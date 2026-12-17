@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use bytemuck::Pod;
@@ -124,9 +125,9 @@ impl<'a> LayoutBoolMut<'a> {
 ///
 /// For `Some`, `LayoutOptionMut` requests space for the tag and the bytes of
 /// a key, integer, or array. `LayoutBoolOptionMut` delegates to it with a `u8`
-/// payload. `FlexibleLayoutOptionMut` uses the nested layout's encoded length
-/// to size the slot before encoding the value. All three clear the trailing
-/// field by writing a zero tag and resizing storage to the end of that tag.
+/// payload. `FlexibleLayoutOptionMut` resizes the slot after the child has
+/// encoded successfully. All three clear the trailing field by resizing
+/// storage to the end of the tag and writing zero there.
 pub struct FlexibleOptionBytes<'a, G> {
     borrowed: &'a mut G,
     offset: usize,
@@ -311,6 +312,14 @@ impl<'a, G: LayoutWriteGuard, T: Encodable + LayoutBounds> FlexibleLayoutOptionM
         }
     }
 
+    /// Sets the nested option. On any returned error, the backing storage
+    /// retains its original bytes and length.
+    ///
+    /// `Some` encodes into a temporary heap buffer the size of the encoded
+    /// child, then resizes storage and copies in the payload. `None` clears
+    /// the field without a temporary buffer.
+    ///
+    /// Failure to reserve the buffer returns [`DataLayoutError::OutputBufferTooSmall`].
     pub fn set(&mut self, value: Option<&T>) -> Result<(), ProgramError> {
         let Some(value) = value else {
             self.slot.resize(0)?[0] = 0;
@@ -320,7 +329,17 @@ impl<'a, G: LayoutWriteGuard, T: Encodable + LayoutBounds> FlexibleLayoutOptionM
         if !(T::MIN_DATA_LEN..=T::MAX_DATA_LEN).contains(&len) {
             return Err(DataLayoutError::InvalidDataLength.into());
         }
-        write_nested_option(self.slot.resize(len)?, Some(value))
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(len)
+            .map_err(|_| DataLayoutError::OutputBufferTooSmall)?;
+        payload.resize(len, 0);
+        write_child(&mut payload, value)?;
+
+        let slot = self.slot.resize(len)?;
+        slot[1..].copy_from_slice(&payload);
+        slot[0] = 1;
+        Ok(())
     }
 }
 
