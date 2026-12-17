@@ -1714,9 +1714,12 @@ impl FieldLayout {
                     |index| quote!(self.field_offsets[#index]),
                 );
                 Ok(quote! {
+                    #[inline(always)]
                     pub fn #field_ident(&self) -> <#ty as ::wheels::layout::Decodable>::View<'a> {
-                        <#ty as ::wheels::layout::Decodable>::decode(&self.bytes[#start..#end])
-                            .expect("validated nested layout field")
+                        // SAFETY: The parent validated the child and recorded its boundaries.
+                        unsafe {
+                            <#ty as ::wheels::layout::Decodable>::view_from_validated(&self.bytes[#start..#end])
+                        }
                     }
                 })
             }

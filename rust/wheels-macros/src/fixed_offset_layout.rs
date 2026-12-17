@@ -379,6 +379,12 @@ pub(crate) fn expand_with_encoder(
                 let view = unsafe { #view_name::__new_unchecked(bytes) };
                 Ok((view, remaining))
             }
+
+            #[inline(always)]
+            unsafe fn view_from_validated_frame(bytes: &[u8]) -> #view_name<'_> {
+                // SAFETY: The parent already validated the child at this address and framed its bytes.
+                unsafe { Self::decode_unchecked(bytes) }
+            }
         }
     };
     let layout_bounds_impl = if has_trailing_variable_field {
@@ -392,12 +398,6 @@ pub(crate) fn expand_with_encoder(
         quote! {
             impl ::wheels::layout::FixedSizeLayout for #struct_name {
                 const DATA_LEN: usize = #struct_name::DATA_LEN;
-
-                #[inline(always)]
-                unsafe fn view_from_validated(bytes: &[u8]) -> #view_name<'_> {
-                    // SAFETY: the caller has already validated this exact child slot.
-                    unsafe { Self::decode_unchecked(bytes) }
-                }
             }
         }
     };
@@ -1465,7 +1465,7 @@ impl FixedFieldKind {
                     let end = #offset + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
                     // SAFETY: the parent validated the child at this offset on construction.
                     unsafe {
-                        <#ty as ::wheels::layout::FixedSizeLayout>::view_from_validated(&self.bytes()[#offset..end])
+                        <#ty as ::wheels::layout::Decodable>::view_from_validated(&self.bytes()[#offset..end])
                     }
                 }
             }),

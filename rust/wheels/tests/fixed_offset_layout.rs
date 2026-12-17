@@ -299,6 +299,7 @@ fn array_after_a_reserved_child_vector_keeps_its_copy_setter() {
 #[test]
 fn required_child_getter_does_not_revisit_validated_entries() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use wheels::variable_offset_layout;
 
     #[fixed_offset_layout(buffer_offset = any)]
     struct Entry {
@@ -314,26 +315,65 @@ fn required_child_getter_does_not_revisit_validated_entries() {
     }
 
     #[fixed_offset_layout(buffer_offset = any)]
-    struct Child {
+    struct Header {
         version: u8,
-        #[capacity = 2]
+        #[capacity = 32]
         entries: Vec<Entry>,
     }
 
     #[fixed_offset_layout(buffer_offset = any)]
     struct Record {
-        child: Child,
+        header: Header,
     }
 
-    assert_eq!(Record::DATA_LEN, 6);
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Packet {
+        header: Header,
+        nonce: u8,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Frame {
+        #[remainder]
+        header: Header,
+    }
+
+    assert_eq!(Record::DATA_LEN, 66);
+    let mut bytes = [0; Record::DATA_LEN + 1];
+    bytes[..2].copy_from_slice(&[9, 32]); // version and entry count
+    bytes[Record::DATA_LEN] = 7; // Packet's nonce follows the header
+    let header_bytes = &bytes[..Record::DATA_LEN];
+
+    let record = Record::decode(header_bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(record.header().version(), 9);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
+    let packet = Packet::decode(&bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(packet.header().version(), 9);
+    assert_eq!(packet.header().bytes(), header_bytes);
+    assert_eq!(packet.nonce(), 7);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
+    let frame = Frame::decode(header_bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(frame.header().version(), 9);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
+    bytes[Record::DATA_LEN - Entry::DATA_LEN] = 2; // invalid tag in the last entry
     assert_eq!(
-        Record::decode(&[9, 2, 1, 1, 2, 0]).unwrap_err(),
+        Record::decode(&bytes[..Record::DATA_LEN]).unwrap_err(),
         DataLayoutError::InvalidOptionTag
     );
-    let view = Record::decode(&[9, 2, 1, 1, 0, 0]).unwrap();
-    let after_decode = ENTRY_VIEWS_DROPPED.load(Relaxed);
-    assert_eq!(view.child().version(), 9);
-    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), after_decode);
+    assert_eq!(
+        Packet::decode(&bytes).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+    assert_eq!(
+        Frame::decode(&bytes[..Record::DATA_LEN]).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
 }
 
 #[fixed_offset_layout(buffer_offset = any)]

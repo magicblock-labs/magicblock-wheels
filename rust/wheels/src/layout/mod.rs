@@ -546,16 +546,6 @@ pub trait FixedSizeLayout: Encodable + Decodable {
     /// Encoded width of one value, in bytes.
     const DATA_LEN: usize;
 
-    /// Returns a child view over a slot already validated by its parent.
-    ///
-    /// # Safety
-    ///
-    /// `bytes` must contain exactly one valid `Self` at a compatible address.
-    #[doc(hidden)]
-    unsafe fn view_from_validated(bytes: &[u8]) -> Self::View<'_> {
-        Self::decode(bytes).expect("validated fixed-size layout")
-    }
-
     /// Whether a fixed-offset parent can reserve a slot of this width.
     /// A `#[variable_offset_layout]` struct can have a known width today while
     /// leaving its field offsets free to change.
@@ -703,6 +693,17 @@ pub trait Decodable {
     /// Use [`PrefixDecodable::decode_prefix`] when the slice contains following records.
     ///
     fn decode<'a>(bytes: &'a [u8]) -> Result<Self::View<'a>, DataLayoutError>;
+
+    /// Builds a child view from the exact frame its parent already validated.
+    /// The default uses the layout's checked decoder.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be the unchanged, correctly placed bytes of one validated `Self`.
+    #[doc(hidden)]
+    unsafe fn view_from_validated(bytes: &[u8]) -> Self::View<'_> {
+        Self::decode(bytes).expect("validated child layout")
+    }
 }
 
 ///
@@ -764,6 +765,21 @@ pub trait PrefixDecodable {
     /// Decodes a prefix and returns the decoded view plus unconsumed bytes.
     ///
     fn decode_prefix<'a>(bytes: &'a [u8]) -> Result<(Self::View<'a>, &'a [u8]), DataLayoutError>;
+
+    /// Builds a view when the parent has already validated and framed this record.
+    /// Fixed-offset layouts can borrow that frame directly.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be the unchanged, correctly placed bytes of one validated
+    /// `Self`, ending at the boundary returned by `decode_prefix`.
+    #[doc(hidden)]
+    unsafe fn view_from_validated_frame(bytes: &[u8]) -> Self::View<'_>
+    where
+        Self: Sized,
+    {
+        <Self as Decodable>::decode(bytes).expect("validated child layout")
+    }
 }
 
 impl<T> Decodable for T
@@ -778,6 +794,12 @@ where
             return Err(DataLayoutError::InvalidDataLength);
         }
         Ok(view)
+    }
+
+    #[inline(always)]
+    unsafe fn view_from_validated(bytes: &[u8]) -> Self::View<'_> {
+        // SAFETY: The caller supplies exactly one previously validated record.
+        unsafe { T::view_from_validated_frame(bytes) }
     }
 }
 
