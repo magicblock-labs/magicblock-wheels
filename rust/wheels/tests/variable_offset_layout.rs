@@ -363,6 +363,70 @@ fn counted_vectors_preserve_numeric_and_any_row_offsets() {
 }
 
 #[test]
+fn counted_variable_rows_keep_their_declared_offset_at_both_widths() {
+    #[variable_offset_layout(buffer_offset = 1)]
+    struct Row {
+        key: [u8; 7],
+        value: Option<u64>,
+    }
+
+    #[variable_offset_layout(buffer_offset = 0)]
+    struct Batch {
+        #[flexible = 1]
+        #[element_size = variable]
+        rows: Vec<Row>,
+    }
+
+    assert_eq!(Row::DATA_LENS, [8, 16]);
+    let values = [None, Some(42), None];
+    let batch = Batch {
+        rows: values
+            .into_iter()
+            .map(|value| Row { key: [0; 7], value })
+            .collect(),
+    };
+    let mut bytes = Aligned([0; 33]);
+    assert!(batch.encode_to(&mut bytes.0).unwrap().is_empty());
+    let rows = Batch::decode(&bytes.0).unwrap().rows();
+    assert_eq!(rows.len(), 3);
+    for ((row, start), value) in rows.iter().zip([1, 9, 25]).zip(values) {
+        assert_eq!(row.bytes().as_ptr(), bytes.0[start..].as_ptr());
+        assert_eq!(row.value(), value);
+    }
+}
+
+#[test]
+fn variable_rows_include_spare_capacity_before_the_next_borrowed_field() {
+    #[fixed_offset_layout(buffer_offset = 0)]
+    struct Row {
+        key: [u8; 6],
+        #[extendable = 1]
+        readings: Vec<u64>,
+    }
+
+    #[variable_offset_layout(buffer_offset = 7)]
+    struct Batch {
+        #[flexible = 1]
+        #[element_size = variable]
+        rows: Vec<Row>,
+        #[remainder]
+        totals: Vec<u64>,
+    }
+
+    assert_eq!(Row::MIN_DATA_LEN, 8);
+    let mut bytes = Aligned([0; 40]);
+    bytes.0[7] = 2; // row count
+    bytes.0[15] = 1; // first row has room for one reading, currently unused
+    bytes.0[24..30].copy_from_slice(&[2; 6]); // second row has no reserved readings
+    bytes.0[32..].copy_from_slice(&42u64.to_le_bytes());
+    let batch = Batch::decode(&bytes.0[7..]).unwrap();
+    let rows = batch.rows();
+    assert_eq!(rows.get(0).unwrap().readings().capacity(), 1);
+    assert_eq!(rows.get(1).unwrap().key(), [2; 6]);
+    assert_eq!(batch.totals(), &[42]);
+}
+
+#[test]
 fn variable_layout_supports_pubkey_fields() {
     assert_eq!(PubkeyArgs::DATA_LENS, RawPubkeyArgs::DATA_LENS);
     assert_eq!(PubkeyArgs::DATA_LENS, [41, 73]);

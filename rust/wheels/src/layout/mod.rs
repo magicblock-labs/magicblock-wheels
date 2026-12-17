@@ -542,6 +542,30 @@ pub trait DataLayoutKind {
 ///     #[flexible = 1] #[element_size = fixed] rows: Vec<Row>,
 /// }
 /// ```
+///
+/// A counted variable-size row must preserve its offset at every possible
+/// width. This row occupies eight bytes for `None` and nine for `Some`.
+///
+/// ```compile_fail,E0080
+/// # extern crate alloc;
+/// use wheels::variable_offset_layout;
+/// #[variable_offset_layout(buffer_offset = 1)]
+/// struct Row { key: [u8; 7], value: Option<u8> }
+/// #[variable_offset_layout(buffer_offset = 0)]
+/// struct Batch { #[flexible = 1] #[element_size = variable] rows: Vec<Row> }
+/// ```
+///
+/// Even when both widths (8 and 16) preserve alignment, a two-byte count
+/// cannot place the first row at offset 1 in a parent starting at offset 0.
+///
+/// ```compile_fail,E0080
+/// # extern crate alloc;
+/// use wheels::variable_offset_layout;
+/// #[variable_offset_layout(buffer_offset = 1)]
+/// struct Row { key: [u8; 7], value: Option<u64> }
+/// #[variable_offset_layout(buffer_offset = 0)]
+/// struct Batch { #[flexible = 2] #[element_size = variable] rows: Vec<Row> }
+/// ```
 pub trait LayoutPlacement {
     /// `None` accepts every address. `Some(0..=7)` requires that byte offset.
     const BUFFER_OFFSET: Option<usize>;
