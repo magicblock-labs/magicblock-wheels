@@ -206,6 +206,30 @@ impl<G: LayoutWriteGuard> LayoutBoolOptionMut<FlexibleOptionBytes<'_, G>> {
     }
 }
 
+/// Mutable slot for a required fixed-size, fixed-offset child.
+///
+/// - `field: Header`
+///
+/// `view.field_mut().set(&header)?` writes the child into its existing slot.
+pub struct FixedLayoutMut<'a, T> {
+    slot: &'a mut [u8],
+    _marker: PhantomData<T>,
+}
+
+impl<'a, T: FixedSizeLayout> FixedLayoutMut<'a, T> {
+    #[doc(hidden)]
+    pub fn new(slot: &'a mut [u8]) -> Self {
+        Self {
+            slot,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn set(&mut self, value: &T) -> Result<(), ProgramError> {
+        write_child(self.slot, value)
+    }
+}
+
 /// Mutable slot for a final `Option<T>` field where `T` is a user-defined
 /// [`FixedSizeLayout`].
 ///
@@ -273,10 +297,15 @@ fn write_nested_option<T: Encodable>(
     value: Option<&T>,
 ) -> Result<(), ProgramError> {
     if let Some(value) = value {
-        if !value.encode_to(&mut slot[1..])?.is_empty() {
-            return Err(DataLayoutError::InvalidDataLength.into());
-        }
+        write_child(&mut slot[1..], value)?;
     }
     slot[0] = u8::from(value.is_some());
+    Ok(())
+}
+
+fn write_child<T: Encodable>(slot: &mut [u8], value: &T) -> Result<(), ProgramError> {
+    if !value.encode_to(slot)?.is_empty() {
+        return Err(DataLayoutError::InvalidDataLength.into());
+    }
     Ok(())
 }

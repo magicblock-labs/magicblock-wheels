@@ -138,12 +138,17 @@ mod variable_offset_layout;
 ///   - Integer primitives, fixed-size arrays of integer primitives, and Vecs of
 ///     supported fixed-value element types are supported.
 ///   - `Vec<T>` for user-defined layout element types is supported when `T`
-///     implements `FixedSizeLayout`. Fixed-capacity generated views return
+///     implements `FixedSizeLayout`. Child structs must declare `#[fixed_offset_layout]`
+///     because each element occupies a fixed-width slot. Fixed-capacity generated views return
 ///     `FixedLayoutSlice<'_, T>`. Final extendable Vec getters return
 ///     `ExtendableVec`.
+///   - A required child such as `header: Header` must declare `#[fixed_offset_layout]`
+///     and have a constant `DATA_LEN`. It occupies exactly its own bytes, in any field
+///     position. Read it with `view.header()` and replace it with `view.header_mut().set(&header)?`.
 ///   - `Option<T>` for a user-defined layout type is supported as the final
 ///     field. Without `#[flexible]`, `T` must implement `FixedSizeLayout` and
-///     the field reserves a tag and fixed-size payload. With `#[flexible]`,
+///     a child struct must declare `#[fixed_offset_layout]`. The field reserves a
+///     tag and fixed-size payload. With `#[flexible]`,
 ///     `T` may have a fixed or variable encoded size and must implement
 ///     `Encodable`, `PrefixDecodable`, and `LayoutBounds`. A child using
 ///     `option = implicit` requires an exact slice and cannot supply the
@@ -189,7 +194,8 @@ mod variable_offset_layout;
 ///     `&mut T` when its alignment is guaranteed. A copy-decoded integer such
 ///     as `u32` uses `LayoutCopyMut` with `buffer_offset = any` or when its
 ///     numeric offset cannot guarantee alignment. Encoded bool/Option fields
-///     return slot helpers, user-defined nested-layout options return `FixedLayoutOptionMut` or
+///     return slot helpers, required child structs return `FixedLayoutMut`,
+///     user-defined nested-layout options return `FixedLayoutOptionMut` or
 ///     `FlexibleLayoutOptionMut`,
 ///     fixed-capacity Vec fields return `FixedCapacityVec`, and trailing
 ///     extendable Vec fields return `ExtendableVec`.
@@ -323,10 +329,10 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     `false` and any non-zero byte decodes as `true`.
 ///   - `Vec<bool>` is intentionally not supported by `variable_offset_layout`
 ///     because its current view API exposes borrowed slices for `Vec` fields.
-///   - A field such as `action: Action` can hold an enum declared with `enum_layout`. Use a
-///     self-delimiting enum if other fields follow. A final `#[remainder] action: Action`
-///     supplies an exact frame, including for `discriminator = len`. Direct enum fields
-///     require the parent to use the default tagged option encoding.
+///   - Required child structs and enums use their own encoding without a field header.
+///     Use a self-delimiting child for `header: Header`. A final `#[remainder]` field
+///     supplies the child with an exact frame, including for `discriminator = len`.
+///     The parent uses the default tagged option encoding.
 ///   - Plain `Pubkey`/`Address` and `Option<Pubkey>`/`Option<Address>` are supported.
 ///     `Pubkey` is encoded as 32 raw bytes and views return borrowed keys.
 ///   - `Vec<Pubkey>`/`Vec<Address>` is supported and views return borrowed key

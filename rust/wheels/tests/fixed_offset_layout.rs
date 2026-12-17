@@ -190,6 +190,58 @@ fn account_config_round_trips_and_mutates_scalar_fields() {
     assert_eq!(view.sponsored(), Some(true));
 }
 
+#[test]
+fn required_child_occupies_one_fixed_slot() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Record {
+        version: u8,
+        config: AccountConfig,
+        nonce: u8,
+    }
+
+    assert_eq!(Record::OFFSETS, [0, 1, 1 + AccountConfig::DATA_LEN]);
+    assert_eq!(Record::DATA_LEN, 2 + AccountConfig::DATA_LEN);
+    let mut config = AccountConfig {
+        enabled: true,
+        authority: Address::from([4; 32]),
+        sponsored: None,
+        threshold: 9,
+    };
+    let record = Record {
+        version: 1,
+        config: config.clone(),
+        nonce: 7,
+    };
+    let mut bytes = record.encode().unwrap();
+    assert_eq!(
+        &bytes[Record::OFFSET_CONFIG..Record::OFFSET_NONCE],
+        config.encode().unwrap()
+    );
+    let view = Record::decode(&bytes).unwrap();
+    assert_eq!(view.config().threshold(), 9);
+    assert_eq!(
+        view.config().bytes().as_ptr(),
+        bytes[Record::OFFSET_CONFIG..].as_ptr()
+    );
+
+    let tag = Record::OFFSET_CONFIG + AccountConfig::OFFSET_SPONSORED;
+    bytes[tag] = 2;
+    assert_eq!(
+        Record::decode(&bytes).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+    bytes[tag] = 0;
+    let storage = TestStorage::new(bytes);
+    config.threshold = 42;
+    let mut view = Record::decode_mut(&storage).unwrap();
+    view.config_mut().set(&config).unwrap();
+    let view = view.as_view();
+    assert_eq!(
+        (view.version(), view.config().threshold(), view.nonce()),
+        (1, 42, 7)
+    );
+}
+
 #[fixed_offset_layout(buffer_offset = any)]
 struct FixedNestedOptionArgs {
     header: u8,
