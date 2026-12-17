@@ -342,8 +342,6 @@ pub(crate) fn expand_with_encoder(
             }
         }
     };
-    let variable_offset_count = usize_lit(variable_offset_count);
-
     let implicit_len_helpers =
         implicit_len_helpers(min_datalen.unwrap_or(0), &fields.named, &field_layouts)?;
     let implicit_len_validation = implicit_len_validation(
@@ -364,7 +362,8 @@ pub(crate) fn expand_with_encoder(
         data_len_validation(struct_name, min_datalen, max_datalen, &field_layouts)?;
     // Implicit options infer presence from total length, so prefix decoding
     // remains exact-slice only until a framing policy is chosen.
-    let prefix_len_validation = if args.option_encoding == StructOptionEncoding::Implicit {
+    let implicit_options = args.option_encoding == StructOptionEncoding::Implicit;
+    let prefix_len_validation = if implicit_options {
         quote! {
             #data_len_validation
             #implicit_len_validation
@@ -373,7 +372,22 @@ pub(crate) fn expand_with_encoder(
         quote!()
     };
     let remainder_count_field = remainder_child.map(|_| quote!(remainder_count: usize,));
-    let decodable_impl = if args.option_encoding == StructOptionEncoding::Implicit {
+    // When the view stores only bytes, the parent's validated frame is enough to rebuild it.
+    let validated_view = (variable_offset_count == 0 && remainder_child.is_none()).then(|| {
+        let method = if implicit_options || has_remainder_field {
+            quote!(view_from_validated)
+        } else {
+            quote!(view_from_validated_frame)
+        };
+        quote! {
+            #[inline(always)]
+            unsafe fn #method(bytes: &[u8]) -> Self::View<'_> {
+                #view_name { bytes, field_offsets: [] }
+            }
+        }
+    });
+    let variable_offset_count = usize_lit(variable_offset_count);
+    let decodable_impl = if implicit_options {
         quote! {
             impl ::wheels::layout::Decodable for #struct_name {
                 type View<'a> = #view_name<'a>;
@@ -388,6 +402,8 @@ pub(crate) fn expand_with_encoder(
                     }
                     Ok(#view_name { bytes, field_offsets })
                 }
+
+                #validated_view
             }
         }
     } else if has_remainder_field {
@@ -405,6 +421,8 @@ pub(crate) fn expand_with_encoder(
                     let (_prefix_len, field_offsets) = Self::__validate_prefix(bytes)?;
                     Ok(#view_name { bytes, field_offsets, #remainder_count })
                 }
+
+                #validated_view
             }
         }
     } else {
@@ -424,6 +442,8 @@ pub(crate) fn expand_with_encoder(
                     };
                     Ok((#view_name { bytes, field_offsets }, remaining))
                 }
+
+                #validated_view
             }
         }
     };

@@ -767,7 +767,7 @@ pub trait PrefixDecodable {
     fn decode_prefix<'a>(bytes: &'a [u8]) -> Result<(Self::View<'a>, &'a [u8]), DataLayoutError>;
 
     /// Builds a view when the parent has already validated and framed this record.
-    /// Fixed-offset layouts can borrow that frame directly.
+    /// Generated views that store only the record's bytes borrow the frame directly.
     ///
     /// # Safety
     ///

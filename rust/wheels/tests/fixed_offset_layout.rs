@@ -338,6 +338,26 @@ fn required_child_getter_does_not_revisit_validated_entries() {
         header: Header,
     }
 
+    #[variable_offset_layout(buffer_offset = any)]
+    struct CountedHeader {
+        version: u8,
+        #[flexible = 1]
+        #[element_size = fixed]
+        entries: Vec<Entry>,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct CountedPacket {
+        header: CountedHeader,
+        nonce: u8,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Envelope {
+        #[remainder]
+        frame: Frame,
+    }
+
     assert_eq!(Record::DATA_LEN, 66);
     let mut bytes = [0; Record::DATA_LEN + 1];
     bytes[..2].copy_from_slice(&[9, 32]); // version and entry count
@@ -361,6 +381,18 @@ fn required_child_getter_does_not_revisit_validated_entries() {
     assert_eq!(frame.header().version(), 9);
     assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
 
+    let packet = CountedPacket::decode(&bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(packet.header().version(), 9);
+    assert_eq!(packet.header().entries().len(), 32);
+    assert_eq!(packet.nonce(), 7);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
+    let envelope = Envelope::decode(header_bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(envelope.frame().header().version(), 9);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
     bytes[Record::DATA_LEN - Entry::DATA_LEN] = 2; // invalid tag in the last entry
     assert_eq!(
         Record::decode(&bytes[..Record::DATA_LEN]).unwrap_err(),
@@ -368,6 +400,10 @@ fn required_child_getter_does_not_revisit_validated_entries() {
     );
     assert_eq!(
         Packet::decode(&bytes).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+    assert_eq!(
+        CountedPacket::decode(&bytes).unwrap_err(),
         DataLayoutError::InvalidOptionTag
     );
     assert_eq!(
