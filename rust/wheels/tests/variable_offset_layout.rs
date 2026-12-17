@@ -38,6 +38,33 @@ fn required_fixed_child_starts_at_its_declared_offset() {
     assert_eq!(view.samples(), &[42]);
 }
 
+#[test]
+fn required_child_preserves_fixed_width_for_options_and_vectors() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Header {
+        version: u8,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Entry {
+        header: Header,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Batch {
+        selected: Option<Entry>,
+        #[flexible = 1]
+        #[element_size = fixed]
+        entries: Vec<Entry>,
+    }
+
+    assert_eq!(Entry::FIXED_DATA_LEN, Some(1));
+    let batch = Batch::decode(&[1, 7, 2, 11, 19]).unwrap();
+    assert_eq!(batch.selected().unwrap().header().version(), 7);
+    assert_eq!(batch.entries().len(), 2);
+    assert_eq!(batch.entries().get(1).unwrap().header().version(), 19);
+}
+
 #[variable_offset_layout(buffer_offset = any)]
 struct PubkeyArgs {
     payer: Address,

@@ -242,6 +242,68 @@ fn required_child_occupies_one_fixed_slot() {
     );
 }
 
+#[test]
+fn aligned_array_after_a_required_child_can_be_mutated_by_reference() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Header {
+        version: u32,
+    }
+
+    #[fixed_offset_layout(buffer_offset = 0)]
+    struct Record {
+        header: Header,
+        counters: [u32; 3],
+    }
+
+    assert_eq!(Record::OFFSET_COUNTERS, 4);
+    assert_eq!(Record::DATA_LEN, 16);
+    let storage = TestStorage::new(vec![0; Record::DATA_LEN]);
+    let mut view = Record::decode_mut(&storage).unwrap();
+    let counters: &mut [u32; 3] = view.counters_mut();
+    counters[1] = 42;
+    assert_eq!(view.as_view().counters(), &[0, 42, 0]);
+}
+
+#[test]
+fn required_child_getter_does_not_revisit_validated_entries() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Entry {
+        flag: Option<bool>,
+    }
+
+    // Each validation of a vector entry creates and drops its view.
+    static ENTRY_VIEWS_DROPPED: AtomicUsize = AtomicUsize::new(0);
+    impl Drop for EntryView<'_> {
+        fn drop(&mut self) {
+            ENTRY_VIEWS_DROPPED.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Child {
+        version: u8,
+        #[capacity = 2]
+        entries: Vec<Entry>,
+    }
+
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Record {
+        child: Child,
+    }
+
+    assert_eq!(Record::DATA_LEN, 6);
+    assert_eq!(
+        Record::decode(&[9, 2, 1, 1, 2, 0]).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+    let view = Record::decode(&[9, 2, 1, 1, 0, 0]).unwrap();
+    let after_decode = ENTRY_VIEWS_DROPPED.load(Relaxed);
+    assert_eq!(view.child().version(), 9);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), after_decode);
+}
+
 #[fixed_offset_layout(buffer_offset = any)]
 struct FixedNestedOptionArgs {
     header: u8,
