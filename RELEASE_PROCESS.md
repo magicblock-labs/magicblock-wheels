@@ -5,10 +5,10 @@ To release both, follow both rows. The tags can point to the same commit on `mas
 
 | Release branch | Git tag | Publishes |
 | --- | --- | --- |
-| `release/rust-v0.4.0` | `rust-v0.4.0` | `wheels-macros` and `wheels` at `0.4.0` |
-| `release/npm-v0.2.1` | `npm-v0.2.1` | `@magicblock-labs/wheels@0.2.1` under `latest` |
-| `release/rust-v0.4.0-alpha.1` | `rust-v0.4.0-alpha.1` | Both crates at `0.4.0-alpha.1` |
-| `release/npm-v0.4.0-rc.1` | `npm-v0.4.0-rc.1` | `@magicblock-labs/wheels@0.4.0-rc.1` under `rc` |
+| `release/wheels-rs-v0.4.0` | `wheels-rs-v0.4.0` | `wheels-macros` and `wheels` at `0.4.0` |
+| `release/wheels-ts-v0.2.1` | `wheels-ts-v0.2.1` | `@magicblock-labs/wheels@0.2.1` under `latest` |
+| `release/wheels-rs-v0.4.0-alpha.1` | `wheels-rs-v0.4.0-alpha.1` | Both crates at `0.4.0-alpha.1` |
+| `release/wheels-ts-v0.4.0-rc.1` | `wheels-ts-v0.4.0-rc.1` | `@magicblock-labs/wheels@0.4.0-rc.1` under `rc` |
 
 Use the same version string in the manifest, branch, and tag. Both ecosystems
 accept `-alpha.N`, `-beta.N`, and `-rc.N`. npm publishes each prerelease under
@@ -22,7 +22,7 @@ merged commit once. CI rejects a push that moves an existing release tag.
 
 Start your release branch from `master`.
 
-- **Rust** — `release/rust-v<version>`
+- **Rust** — `release/wheels-rs-v<version>`
 
   - Set `workspace.package.version` in the root `Cargo.toml`. In `rust/wheels/Cargo.toml`,
     pin the `wheels-macros` dependency to that exact version (`=<version>`).
@@ -31,7 +31,7 @@ Start your release branch from `master`.
   - If an upload stops between crates, rerun the failed job for the same tag.
     It checks crates.io and publishes the missing crate.
 
-- **npm** — `release/npm-v<version>`
+- **TypeScript (npm)** — `release/wheels-ts-v<version>`
 
   - In `ts/`, run `npm version <version> --no-git-tag-version`.
   - Commit the updated `package.json` and `package-lock.json`.
@@ -45,18 +45,20 @@ Start your release branch from `master`.
     For example, to publish the npm release candidate, run
 
     ```sh
-    git tag -a npm-v0.4.0-rc.1 <merge-commit> -m 'npm 0.4.0-rc.1'
-    git push origin refs/tags/npm-v0.4.0-rc.1
+    git tag -a wheels-ts-v0.4.0-rc.1 <merge-commit> -m 'wheels 0.4.0-rc.1 (TypeScript)'
+    git push origin refs/tags/wheels-ts-v0.4.0-rc.1
     ```
 
-  - Pushing the tag publishes the package. GitHub Release notes are optional.
+  - Pushing the tag publishes the package. Use `wheels <version> (Rust)` or
+    `wheels <version> (TypeScript)` for the GitHub release title. Mark alpha, beta,
+    and release candidates as prereleases. Release notes are optional.
 
 ## Before the first release
 
 - Set the project-approved license in the Rust manifests and npm package before
   releasing each ecosystem. Include the corresponding license text in its packages.
 - Create the `crates-io` and `npm` GitHub environments. Limit deployment to
-  `rust-v*` and `npm-v*` tags respectively. Use a GitHub tag ruleset to restrict
+  `wheels-rs-v*` and `wheels-ts-v*` tags respectively. Use a GitHub tag ruleset to restrict
   creation to release maintainers and block updates and deletions. Release
   branches run their checks without registry credentials.
 - For the first Rust release, set the repository secret `CRATES_TOKEN`

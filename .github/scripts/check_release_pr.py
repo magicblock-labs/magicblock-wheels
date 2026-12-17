@@ -20,7 +20,7 @@ def check_pr(branch, base):
         ecosystem, version, _ = parse_release_ref(f"refs/heads/{branch}")
         check_manifests(ecosystem, version)
 
-    manifests = {"Cargo.toml": "rust", "ts/package.json": "npm"}
+    manifests = {"Cargo.toml": "wheels-rs", "ts/package.json": "wheels-ts"}
     # A new manifest introduces a package. Its first release can be prepared later.
     modified = subprocess.check_output(
         ["git", "diff", "--name-only", "--diff-filter=M", base, "HEAD", "--", *manifests], text=True
