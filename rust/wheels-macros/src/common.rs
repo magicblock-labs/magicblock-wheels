@@ -175,6 +175,22 @@ pub(crate) enum AccessMode {
 }
 
 /// The built-in field types for which both macros know the size and alignment.
+///
+/// For a `Vec<T>` field, the macros classify each element by its type `T`.
+/// Here `U64` refers to `solana_zero_copy::unaligned::U64`.
+///
+/// | Field type | `ty` | Variant | `size` (bytes) | `align` (bytes) |
+/// | --- | --- | --- | ---: | ---: |
+/// | `u64` | `u64` | `Integer` | 8 | 8 |
+/// | `[u8; 32]` | `[u8; 32]` | `Pod` | 32 | 1 |
+/// | `[[u16; 2]; 4]` | `[[u16; 2]; 4]` | `Pod` | 16 | 2 |
+/// | `Vec<[u8; 8]>` | `[u8; 8]` | `Pod` | 8 | 1 |
+/// | `Vec<U64>` | `U64` | `Pod` | 8 | 1 |
+///
+/// When `#[flexible = 1] amounts: Vec<U64>` starts at byte 0, the count
+/// occupies byte 0. With three elements, their starting offsets are 1, 9,
+/// and 17. Each element occupies 8 bytes, giving a 24-byte payload and a
+/// 25-byte field including the count.
 #[derive(Clone)]
 pub(crate) enum FixedValueKind {
     /// A one-byte boolean, as in `enabled: bool`. Zero decodes as false.
@@ -186,12 +202,17 @@ pub(crate) enum FixedValueKind {
     /// A 32-byte Solana address, written as `Pubkey` or `Address`.
     Pubkey { ty: Type },
 
-    /// A fixed-width value copied or borrowed through its `bytemuck::Pod` representation.
-    ///
-    /// - `nonce: [u8; 32]`
-    /// - `pairs: [[u16; 2]; 4]`
-    /// - `U64` in `amounts: Vec<U64>`
-    Pod { ty: Type, size: usize, align: usize },
+    /// An integer array or a supported Solana unaligned vector element
+    /// accessed through its `bytemuck::Pod` representation.
+    Pod {
+        /// Rust type of one value. For a `Vec<T>` field, this is `T`.
+        ty: Type,
+        /// Encoded width of one value in bytes. In a vector this is the element stride.
+        size: usize,
+        /// Required alignment in bytes. A typed borrow must start at an address
+        /// that is a multiple of this value.
+        align: usize,
+    },
 }
 
 impl FixedValueKind {
