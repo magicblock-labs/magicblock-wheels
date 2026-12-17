@@ -112,6 +112,34 @@ impl LayoutWriteGuard for TestWriteGuard<'_> {
 }
 
 #[test]
+fn extendable_vectors_push_and_borrow_unaligned_solana_integers() {
+    use solana_zero_copy::unaligned::{U16, U32, U64};
+
+    macro_rules! check {
+        ($wrapper:ident, $number:expr) => {{
+            #[fixed_offset_layout(buffer_offset = any)]
+            struct Balances {
+                #[extendable = 1]
+                amounts: Vec<solana_zero_copy::unaligned::$wrapper>,
+            }
+
+            let storage = TestStorage::new(vec![0, 0]);
+            let mut view = Balances::decode_mut(&storage).unwrap();
+            let value = $wrapper::from($number);
+            view.amounts_mut().push(value).unwrap();
+            let amounts: &[$wrapper] = view.as_view().amounts().as_slice();
+            assert_eq!(amounts, &[value]);
+            assert_eq!(&view.bytes()[..2], &[1, 1]);
+            assert_eq!(&view.bytes()[2..], &$number.to_le_bytes());
+        }};
+    }
+
+    check!(U16, 0x1234_u16);
+    check!(U32, 0x1234_5678_u32);
+    check!(U64, 0x1234_5678_9abc_def0_u64);
+}
+
+#[test]
 fn max_len_storage_shrinks_exactly_and_grows_in_steps() {
     let storage = TestStorage::new(vec![0; 9]);
     let max_len_storage = MaxLenStorage::new(&storage, 16, 4);

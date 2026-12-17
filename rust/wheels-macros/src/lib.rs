@@ -137,6 +137,8 @@ mod variable_offset_layout;
 ///     supported. Views return borrowed keys.
 ///   - Integer primitives, fixed-size arrays of integer primitives, and Vecs of
 ///     supported fixed-value element types are supported.
+///   - Vectors of `solana_zero_copy::unaligned::{U16, U32, U64}` can be
+///     borrowed at any offset with the `solana-zero-copy` crate's `bytemuck` feature.
 ///   - `Vec<T>` for user-defined layout element types is supported when `T`
 ///     implements `FixedSizeLayout`. Child structs must declare `#[fixed_offset_layout]`
 ///     because each element occupies a fixed-width slot. Fixed-capacity generated views return
@@ -337,6 +339,8 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     `Pubkey` is encoded as 32 raw bytes and views return borrowed keys.
 ///   - `Vec<Pubkey>`/`Vec<Address>` is supported and views return borrowed key
 ///     slices.
+///   - Vectors of `solana_zero_copy::unaligned::{U16, U32, U64}` can be
+///     borrowed at any offset with the `solana-zero-copy` crate's `bytemuck` feature.
 ///   - A counted `Vec<T>` of user-defined layout elements requires
 ///     `#[element_size = fixed]` or `#[element_size = variable]`.
 ///     With `fixed`, `T` must have one known, nonzero encoded width and generated

@@ -11,6 +11,62 @@ use wheels::{
 struct Aligned<const N: usize>([u8; N]);
 
 #[test]
+fn layout_vectors_borrow_solana_integers_after_a_one_byte_header() {
+    use solana_zero_copy::unaligned::{U16, U32, U64};
+
+    macro_rules! check {
+        ($wrapper:ident, $native:ident, $numbers:expr) => {{
+            #[fixed_offset_layout(buffer_offset = any)]
+            struct Fixed {
+                #[capacity = 2]
+                amounts: Vec<$wrapper>,
+            }
+            #[variable_offset_layout(buffer_offset = any)]
+            struct Counted {
+                #[flexible = 1]
+                amounts: Vec<solana_zero_copy::unaligned::$wrapper>,
+            }
+            #[variable_offset_layout(buffer_offset = any)]
+            struct Remainder {
+                version: u8,
+                #[remainder]
+                amounts: Vec<$wrapper>,
+            }
+
+            let numbers: [$native; 2] = $numbers;
+            let fixed = Fixed {
+                amounts: numbers.map($wrapper::from).to_vec(),
+            };
+            let counted = Counted {
+                amounts: fixed.amounts.clone(),
+            };
+            let encoders: [&dyn Encodable; 2] = [&fixed, &counted];
+            for encoder in encoders {
+                let mut bytes = Aligned([0; Fixed::DATA_LEN]);
+                assert!(encoder.encode_to(&mut bytes.0).unwrap().is_empty());
+                assert_eq!(bytes.0[0], 2);
+                let payload = &bytes.0[1..];
+                assert_eq!(payload, numbers.map($native::to_le_bytes).as_flattened());
+
+                let fixed = Fixed::decode(&bytes.0).unwrap();
+                let counted = Counted::decode(&bytes.0).unwrap();
+                // The remainder layout treats the count byte as its version.
+                let remainder = Remainder::decode(&bytes.0).unwrap();
+                for amounts in [fixed.amounts(), counted.amounts(), remainder.amounts()] {
+                    let amounts: &[$wrapper] = amounts;
+                    assert_eq!(amounts.as_ptr().cast::<u8>(), payload.as_ptr());
+                    assert!(amounts.iter().copied().map($native::from).eq(numbers));
+                }
+            }
+        }};
+    }
+
+    check!(U16, u16, [0x0102, 0xfedc]);
+    check!(U32, u32, [0x0102_0304, 0xfedc_ba98]);
+    check!(U64, u64, [0x0102_0304_0506_0708, 0xfedc_ba98_7654_3210]);
+}
+
+#[test]
 fn required_fixed_child_starts_at_its_declared_offset() {
     #[fixed_offset_layout(buffer_offset = 1)]
     struct Header {
