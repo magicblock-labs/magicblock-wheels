@@ -963,6 +963,106 @@ fn fixed_offset_layout_supports_flexible_variable_nested_option() {
 }
 
 #[test]
+fn flexible_nested_option_preserves_the_old_child_and_allows_a_shorter_retry() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Child {
+        #[capacity = 1]
+        bounded: Vec<u8>,
+        #[extendable = 1]
+        tail: Vec<u8>,
+    }
+
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Parent {
+        version: u8,
+        #[flexible]
+        child: Option<Child>,
+    }
+
+    let original = Parent {
+        version: 42,
+        child: Some(Child {
+            bounded: vec![7],
+            tail: vec![1, 2, 3, 4],
+        }),
+    }
+    .encode()
+    .unwrap();
+    let storage = TestStorage::new(original.clone());
+    let capped = MaxLenStorage::new(&storage, original.len(), 0);
+    let mut view = Parent::decode_mut(&capped).unwrap();
+    for replacement in [
+        // The shorter child exceeds its bounded field's capacity.
+        Child {
+            bounded: vec![7, 8],
+            tail: vec![],
+        },
+        // This child encodes successfully, but the parent would grow to 11 bytes.
+        Child {
+            bounded: vec![8],
+            tail: vec![1, 2, 3, 4, 5],
+        },
+    ] {
+        assert_eq!(
+            view.child_mut().set(Some(&replacement)),
+            Err(ProgramError::from(DataLayoutError::LengthExceedsCapacity))
+        );
+        assert_eq!(view.storage_len(), 10);
+        assert_eq!(view.bytes(), original);
+        assert!(storage.resize_lens().is_empty());
+        let child = Parent::decode(view.bytes()).unwrap().child().unwrap();
+        assert_eq!(child.bounded(), &[7]);
+        assert_eq!(child.tail().as_slice(), &[1, 2, 3, 4]);
+    }
+
+    let shorter = Child {
+        bounded: vec![8],
+        tail: vec![],
+    };
+    view.child_mut().set(Some(&shorter)).unwrap();
+    assert_eq!(storage.resize_lens(), [6]);
+    assert_eq!(view.storage_len(), 6);
+    let child = Parent::decode(view.bytes()).unwrap().child().unwrap();
+    assert_eq!(child.bounded(), &[8]);
+    assert!(child.tail().is_empty());
+}
+
+#[test]
+fn flexible_nested_option_preserves_the_old_child_after_a_partial_write() {
+    use wheels::layout::{FlexibleLayoutOptionMut, FlexibleOptionBytes, LayoutBounds};
+
+    struct FailingChild;
+    impl LayoutBounds for FailingChild {
+        const MIN_DATA_LEN: usize = BytePayload::MIN_DATA_LEN;
+        const MAX_DATA_LEN: usize = BytePayload::MIN_DATA_LEN;
+    }
+    impl Encodable for FailingChild {
+        fn encoded_len(&self) -> Result<usize, DataLayoutError> {
+            Ok(Self::MIN_DATA_LEN)
+        }
+
+        fn encode_to<'a>(&self, out: &'a mut [u8]) -> Result<&'a mut [u8], DataLayoutError> {
+            out[0] = 99;
+            Err(DataLayoutError::InvalidDataLength)
+        }
+    }
+
+    // Some(BytePayload { version: 3, payload: vec![] })
+    let original = [7, 1, 3, 0, 0];
+    let storage = TestStorage::new(original.to_vec());
+    let mut guard = storage.borrow_data_mut().unwrap();
+    let slot =
+        FlexibleOptionBytes::new(&mut guard, FlexibleVariableNestedOptionArgs::OFFSET_CONFIG);
+    assert_eq!(
+        FlexibleLayoutOptionMut::new(slot).set(Some(&FailingChild)),
+        Err(ProgramError::from(DataLayoutError::InvalidDataLength))
+    );
+    assert_eq!(&*guard, original);
+    let parent = FlexibleVariableNestedOptionArgs::decode(&guard).unwrap();
+    assert_eq!(parent.config().unwrap().version(), 3);
+}
+
+#[test]
 fn fixed_offset_layout_rejects_invalid_flexible_nested_option() {
     for (bytes, expected_error) in [
         (vec![7, 2, 3, 1, 9], DataLayoutError::InvalidOptionTag),

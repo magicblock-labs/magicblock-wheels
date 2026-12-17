@@ -330,7 +330,7 @@
 //! | Fixed `Option<T>` | [`LayoutOptionMut`] or [`LayoutBoolOptionMut`] | Updates the tag and payload in place; the reserved option slot size does not change.<br><br>`view.authority_mut().set(Some(key));` |
 //! | Trailing flexible `Option<T>` | [`LayoutOptionMut`] or [`LayoutBoolOptionMut`] | `None` resizes storage to the end of the zero tag. `Some` resizes it to fit the tag and payload.<br><br>`view.delegate_mut().set(None)?;` |
 //! | Required child struct | [`FixedLayoutMut`] | Replaces the child in its existing slot.<br><br>`view.header_mut().set(&header)?;` |
-//! | Final `Option<T>` with a nested layout | [`FixedLayoutOptionMut`] or [`FlexibleLayoutOptionMut`] | Encodes a replacement nested value directly into storage. A normal option retains its reserved payload bytes. A flexible option resizes storage to fit the encoded child.<br><br>`view.config_mut().set(Some(&config))?;` |
+//! | Final `Option<T>` with a nested layout | [`FixedLayoutOptionMut`] or [`FlexibleLayoutOptionMut`] | A fixed option writes into its reserved slot. A flexible option encodes `Some` in a child-sized heap buffer, then resizes storage and copies the payload. An error from the flexible setter preserves the parent's bytes and length.<br><br>`view.config_mut().set(Some(&config))?;` |
 //! | `#[capacity = N] Vec<T>` | [`FixedCapacityVec`] | Can `push`, `pop`, `set`, `truncate`, and `clear` active elements up to schema capacity `N`; it never resizes storage.<br><br>`view.items_mut().push(item)?;` |
 //! | Final `#[extendable = N] Vec<T>` | [`ExtendableVec`] | Can `push`, `extend_from_slice`, `pop`, `set`, `truncate`, and `clear`; it may resize storage to grow capacity because the field is trailing.<br><br>`view.tail_mut().push(item)?;` |
 //!
