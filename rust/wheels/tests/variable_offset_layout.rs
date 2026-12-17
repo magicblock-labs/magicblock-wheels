@@ -322,6 +322,47 @@ fn remainder_vec_preserves_the_required_offset_of_each_fixed_width_child() {
 }
 
 #[test]
+fn counted_vectors_preserve_numeric_and_any_row_offsets() {
+    #[variable_offset_layout(buffer_offset = 3)]
+    struct Row {
+        value: u64,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Flag {
+        value: u8,
+    }
+
+    #[variable_offset_layout(buffer_offset = 0)]
+    struct Batch {
+        version: u8,
+        #[flexible = 2]
+        #[element_size = fixed]
+        rows: Vec<Row>,
+        #[flexible = 1]
+        #[element_size = fixed]
+        flags: Vec<Flag>,
+    }
+
+    assert_eq!(Row::DATA_LEN, 8);
+    assert_eq!(Flag::DATA_LEN, 1);
+    let batch = Batch {
+        version: 7,
+        rows: vec![Row { value: 11 }, Row { value: 22 }],
+        flags: vec![Flag { value: 3 }, Flag { value: 4 }],
+    };
+    let mut buf = Aligned([0; 22]);
+    assert!(batch.encode_to(&mut buf.0).unwrap().is_empty());
+    assert_eq!(&buf.0[..3], &[7, 2, 0]);
+    assert_eq!(&buf.0[3..11], &11u64.to_le_bytes());
+    assert_eq!(&buf.0[11..19], &22u64.to_le_bytes());
+    assert_eq!(&buf.0[19..], &[2, 3, 4]);
+    let view = Batch::decode(&buf.0).unwrap();
+    assert_eq!(view.rows().get(1).unwrap().value(), 22);
+    assert_eq!(view.flags().get(1).unwrap().value(), 4);
+}
+
+#[test]
 fn variable_layout_supports_pubkey_fields() {
     assert_eq!(PubkeyArgs::DATA_LENS, RawPubkeyArgs::DATA_LENS);
     assert_eq!(PubkeyArgs::DATA_LENS, [41, 73]);

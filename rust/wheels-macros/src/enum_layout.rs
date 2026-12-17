@@ -581,10 +581,22 @@ pub(crate) fn expand(attr: TokenStream, mut input: ItemEnum) -> syn::Result<Toke
         } else {
             bound(&max_lens, false)
         };
+        let residues = if has_remainder {
+            quote!(::wheels::layout::LengthResidues::ANY)
+        } else {
+            let payloads = variants
+                .iter()
+                .map(|variant| match variant.payload.layout() {
+                    Some(ty) => quote!(<#ty as ::wheels::layout::LayoutBounds>::LEN_RESIDUES),
+                    None => quote!(::wheels::layout::LengthResidues::of(0)),
+                });
+            quote!(::wheels::layout::LengthResidues::union(&[#(#payloads),*]).shifted(#header))
+        };
         quote! {
             impl ::wheels::layout::LayoutBounds for #name {
                 const MIN_DATA_LEN: usize = #min;
                 const MAX_DATA_LEN: usize = #max;
+                const LEN_RESIDUES: ::wheels::layout::LengthResidues = #residues;
             }
         }
     };

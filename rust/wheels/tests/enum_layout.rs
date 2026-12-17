@@ -97,6 +97,58 @@ fn unit_enum_preserves_the_alignment_of_a_following_vector() {
 }
 
 #[test]
+fn tagged_prefix_preserves_the_offset_of_counted_rows() {
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Stamp {
+        time: u64,
+    }
+
+    #[enum_layout(buffer_offset = any)]
+    enum Prefix {
+        Empty,
+        Timestamp(Stamp),
+    }
+
+    #[variable_offset_layout(buffer_offset = 2)]
+    struct Row {
+        samples: [u16; 8],
+    }
+
+    #[variable_offset_layout(buffer_offset = 0)]
+    struct Batch {
+        prefix: Prefix,
+        #[flexible = 1]
+        #[element_size = fixed]
+        rows: Vec<Row>,
+    }
+
+    assert_eq!(Row::DATA_LEN, 16);
+    for (prefix, start) in [
+        (Prefix::Empty, 2),
+        (Prefix::Timestamp(Stamp { time: 9 }), 10),
+    ] {
+        let batch = Batch {
+            prefix,
+            rows: vec![Row { samples: [3; 8] }, Row { samples: [7; 8] }],
+        };
+        let mut bytes = Aligned([0; 42]);
+        let frame = &mut bytes.0[..start + 2 * Row::DATA_LEN];
+        assert!(batch.encode_to(frame).unwrap().is_empty());
+        assert_eq!(frame[start - 1], 2);
+        let view = Batch::decode(frame).unwrap();
+        let rows = view.rows();
+        for (index, value) in [3, 7].into_iter().enumerate() {
+            let row = rows.get(index).unwrap();
+            assert_eq!(row.samples(), &[value; 8]);
+            assert_eq!(
+                row.bytes().as_ptr(),
+                frame[start + index * Row::DATA_LEN..].as_ptr()
+            );
+        }
+    }
+}
+
+#[test]
 fn child_placement_accounts_for_the_tag() {
     #[variable_offset_layout(buffer_offset = 2)]
     struct AtTwo {

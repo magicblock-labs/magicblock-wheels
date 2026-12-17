@@ -201,25 +201,34 @@ pub(crate) fn expand_with_encoder(
             BufferOffset::Fixed(base),
             FieldLayout::FixedLayoutOption { ty, .. }
             | FieldLayout::NestedLayout { ty, .. }
-            | FieldLayout::RemainderLayoutVec { ty },
+            | FieldLayout::RemainderLayoutVec { ty }
+            | FieldLayout::Vec {
+                elem: VecElementKind::FixedSizeLayout { ty },
+                ..
+            },
         ) = (args.buffer_offset, field_layout)
         {
             // Count the headers before the child with all earlier payloads empty.
             // Adding an optional value or a vector entry must preserve that offset.
-            let mut header_bytes = usize::from(matches!(
-                field_layout,
-                FieldLayout::FixedLayoutOption { tagged: true, .. }
-            ));
-            let message =
-                format!("field `{field_ident}` places its child at an incompatible buffer offset");
-            let stride_check =
-                matches!(field_layout, FieldLayout::RemainderLayoutVec { .. }).then(|| {
-                    quote! {
-                        // Every entry must start at the same required offset as the first.
-                        assert!(matches!(<#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN,
-                            ::core::option::Option::Some(width) if width.is_multiple_of(8)), #message);
-                    }
-                });
+            let (mut header_bytes, is_vector) = match field_layout {
+                FieldLayout::Vec { flexible, .. } => (flexible.len_width, true),
+                FieldLayout::RemainderLayoutVec { .. } => (0, true),
+                FieldLayout::FixedLayoutOption { tagged, .. } => (usize::from(*tagged), false),
+                _ => (0, false),
+            };
+            let message = if is_vector {
+                format!("field `{field_ident}` cannot guarantee the declared buffer offset of its first entry")
+            } else {
+                format!("field `{field_ident}` places its child at an incompatible buffer offset")
+            };
+            let stride_check = is_vector.then(|| {
+                let child = quote!(#ty);
+                let message = format!("field `{field_ident}` cannot preserve the buffer offset of `{child}` for the second entry: packed entries with a numeric buffer_offset require a known encoded width divisible by 8");
+                quote! {
+                    assert!(matches!(<#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN,
+                        ::core::option::Option::Some(width) if width.is_multiple_of(8)), #message);
+                }
+            });
             let mut preceding_payloads = Vec::new();
             let mut other_fields = Vec::new();
             for field in &field_layouts[..index] {
@@ -239,20 +248,20 @@ pub(crate) fn expand_with_encoder(
                 }
             }
             let (field_starts, children) = possible_start_residues(other_fields, 8);
-            let child_offsets = field_starts
-                .iter()
-                .map(|start| offset_after_children(base + start + header_bytes, &children, 8));
+            let child_offsets = field_starts.iter().map(|start| {
+                offset_after_children(base + start + header_bytes, &children, 8, &message)
+            });
             let doc = format!("Field `{field_ident}`");
             schema_checks.push(quote! {
                 #[doc = #doc]
                 const _: () = {
                     if let ::core::option::Option::Some(required) = <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET {
-                        #stride_check
                         assert!(#(required == #child_offsets)&&*, #message);
                         #(assert!(
                             ::wheels::layout::fixed_data_len::<#preceding_payloads>().is_multiple_of(8),
                             #message
                         );)*
+                        #stride_check
                     }
                 };
             });
@@ -2529,8 +2538,8 @@ fn validate_borrowed_field_alignment(
         }
         let residue = *aligned_residues.first().expect("single residue");
         if !children.is_empty() {
-            let offset = offset_after_children(residue, &children, align);
             let message = format!("field `{field_ident}` requires {align}-byte alignment after the preceding child layouts");
+            let offset = offset_after_children(residue, &children, align, &message);
             let doc = format!("Field `{field_ident}`");
             schema_checks.push(quote! {
                 #[doc = #doc]
@@ -2761,14 +2770,17 @@ fn offset_after_children(
     offset: usize,
     children: &[&Type],
     modulus: usize,
+    message: &str,
 ) -> proc_macro2::TokenStream {
     let offset = offset % modulus;
     if children.is_empty() {
         return quote!(#offset);
     }
-    let widths = children.iter().map(|ty| quote! {
-        <#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN
-            .expect("a preceding child layout must have a fixed encoded width to prove field alignment") % #modulus
+    let widths = children.iter().map(|ty| {
+        quote! {
+            <#ty as ::wheels::layout::LayoutBounds>::LEN_RESIDUES
+                .single_modulo(#modulus).expect(#message)
+        }
     });
     quote!((#offset #(+ #widths)*) % #modulus)
 }
