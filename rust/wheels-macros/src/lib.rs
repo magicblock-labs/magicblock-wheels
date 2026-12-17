@@ -398,11 +398,12 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///       `Vec<u8>` or `Vec<Pubkey>`.
 ///     - `fixed` means each element has a constant encoded width and the
 ///       generated getter returns `FixedLayoutSlice<'_, T>`.
-///       If the element declares a numeric `buffer_offset`, the first entry
-///       after the count header must start at that offset modulo eight. Its
-///       width must be divisible by eight so each later entry has the same offset.
 ///     - `variable` means each element is self-delimiting through prefix
 ///       decoding and the generated getter returns `VariableLayoutSlice<'_, T>`.
+///     - For either form, a numeric `buffer_offset` requires the first row to
+///       start at that offset modulo eight. Every possible row width must be
+///       divisible by eight so that later rows keep it. For example, 8- and
+///       16-byte rows can share a vector. A row declared `any` accepts every start.
 ///
 /// APIs
 /// ====

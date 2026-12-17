@@ -203,14 +203,13 @@ pub(crate) fn expand_with_encoder(
             | FieldLayout::NestedLayout { ty, .. }
             | FieldLayout::RemainderLayoutVec { ty }
             | FieldLayout::Vec {
-                elem: VecElementKind::FixedSizeLayout { ty },
+                elem:
+                    VecElementKind::FixedSizeLayout { ty } | VecElementKind::VariableSizeLayout { ty },
                 ..
             },
         ) = (args.buffer_offset, field_layout)
         {
-            // Count the headers before the child with all earlier payloads empty.
-            // Adding an optional value or a vector entry must preserve that offset.
-            let (mut header_bytes, is_vector) = match field_layout {
+            let (header_bytes, is_vector) = match field_layout {
                 FieldLayout::Vec { flexible, .. } => (flexible.len_width, true),
                 FieldLayout::RemainderLayoutVec { .. } => (0, true),
                 FieldLayout::FixedLayoutOption { tagged, .. } => (usize::from(*tagged), false),
@@ -223,31 +222,18 @@ pub(crate) fn expand_with_encoder(
             };
             let stride_check = is_vector.then(|| {
                 let child = quote!(#ty);
-                let message = format!("field `{field_ident}` cannot preserve the buffer offset of `{child}` for the second entry: packed entries with a numeric buffer_offset require a known encoded width divisible by 8");
-                quote! {
-                    assert!(matches!(<#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN,
-                        ::core::option::Option::Some(width) if width.is_multiple_of(8)), #message);
-                }
+                let bounds = quote!(<#ty as ::wheels::layout::LayoutBounds>);
+                let (valid, reason) = if matches!(field_layout, FieldLayout::RemainderLayoutVec { .. }) {
+                    (quote!(matches!(#bounds::FIXED_DATA_LEN, ::core::option::Option::Some(width) if width.is_multiple_of(8))),
+                        "a remainder vector requires a known encoded width divisible by 8")
+                } else {
+                    (quote!(matches!(#bounds::LEN_RESIDUES.single_modulo(8), ::core::option::Option::Some(0))),
+                        "every possible encoded row width must be divisible by 8")
+                };
+                let message = format!("field `{field_ident}` cannot preserve the buffer offset of `{child}` for the second entry: {reason}");
+                quote!(assert!(#valid, #message);)
             });
-            let mut preceding_payloads = Vec::new();
-            let mut other_fields = Vec::new();
-            for field in &field_layouts[..index] {
-                match field {
-                    FieldLayout::FixedLayoutOption { ty, tagged } => {
-                        header_bytes += usize::from(*tagged);
-                        preceding_payloads.push(ty);
-                    }
-                    FieldLayout::Vec {
-                        elem: VecElementKind::FixedSizeLayout { ty },
-                        flexible,
-                    } => {
-                        header_bytes += flexible.len_width;
-                        preceding_payloads.push(ty);
-                    }
-                    _ => other_fields.push(field),
-                }
-            }
-            let (field_starts, children) = possible_start_residues(other_fields, 8);
+            let (field_starts, children) = possible_start_residues(&field_layouts[..index], 8);
             let child_offsets = field_starts.iter().map(|start| {
                 offset_after_children(base + start + header_bytes, &children, 8, &message)
             });
@@ -257,10 +243,6 @@ pub(crate) fn expand_with_encoder(
                 const _: () = {
                     if let ::core::option::Option::Some(required) = <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET {
                         assert!(#(required == #child_offsets)&&*, #message);
-                        #(assert!(
-                            ::wheels::layout::fixed_data_len::<#preceding_payloads>().is_multiple_of(8),
-                            #message
-                        );)*
                         #stride_check
                     }
                 };
@@ -467,12 +449,22 @@ pub(crate) fn expand_with_encoder(
     };
     let layout_bounds_impl = match exact_data_lens(&field_layouts) {
         Some(exact_lens) if exact_lens.len() == 1 => quote!(),
-        _ => quote! {
-            impl ::wheels::layout::LayoutBounds for #struct_name {
-                const MIN_DATA_LEN: usize = #struct_name::__MIN_DATA_LEN;
-                const MAX_DATA_LEN: usize = #struct_name::__MAX_DATA_LEN;
+        _ => {
+            let (residues, children) = possible_start_residues(&field_layouts, 8);
+            let set = quote!(::wheels::layout::LengthResidues);
+            let lengths = if residues.len() == 8 {
+                quote!(#set::ANY)
+            } else {
+                quote!(#set::union(&[#(#set::of(#residues)),*]) #(.plus(#children))*)
+            };
+            quote! {
+                impl ::wheels::layout::LayoutBounds for #struct_name {
+                    const MIN_DATA_LEN: usize = #struct_name::__MIN_DATA_LEN;
+                    const MAX_DATA_LEN: usize = #struct_name::__MAX_DATA_LEN;
+                    const LEN_RESIDUES: #set = #lengths;
+                }
             }
-        },
+        }
     };
 
     let checks = comptime_checks(quote!(#(#schema_checks)*));
@@ -2745,12 +2737,12 @@ fn exact_start_offset(layouts: &[FieldLayout]) -> Option<usize> {
     Some(offset)
 }
 
-/// Nested layout widths come from the compiled child types. Keep them separate from the
-/// offsets the macro can calculate from the other fields' declarations.
-fn possible_start_residues<'a>(
-    layouts: impl IntoIterator<Item = &'a FieldLayout>,
+/// Split the lengths known during macro expansion from those Rust computes
+/// from child types. Each field contributes to the sum exactly once.
+fn possible_start_residues(
+    layouts: &[FieldLayout],
     modulus: usize,
-) -> (BTreeSet<usize>, Vec<&'a Type>) {
+) -> (BTreeSet<usize>, Vec<proc_macro2::TokenStream>) {
     let mut residues = BTreeSet::from([0usize]);
     let mut children = Vec::new();
     for layout in layouts {
@@ -2768,7 +2760,7 @@ fn possible_start_residues<'a>(
 
 fn offset_after_children(
     offset: usize,
-    children: &[&Type],
+    children: &[proc_macro2::TokenStream],
     modulus: usize,
     message: &str,
 ) -> proc_macro2::TokenStream {
@@ -2776,12 +2768,9 @@ fn offset_after_children(
     if children.is_empty() {
         return quote!(#offset);
     }
-    let widths = children.iter().map(|ty| {
-        quote! {
-            <#ty as ::wheels::layout::LayoutBounds>::LEN_RESIDUES
-                .single_modulo(#modulus).expect(#message)
-        }
-    });
+    let widths = children
+        .iter()
+        .map(|lengths| quote!(#lengths.single_modulo(#modulus).expect(#message)));
     quote!((#offset #(+ #widths)*) % #modulus)
 }
 
@@ -2792,10 +2781,10 @@ fn shift_residues(residues: &BTreeSet<usize>, shift: usize, modulus: usize) -> B
         .collect()
 }
 
-fn possible_len_residues<'a>(
-    layout: &'a FieldLayout,
+fn possible_len_residues(
+    layout: &FieldLayout,
     modulus: usize,
-    children: &mut Vec<&'a Type>,
+    children: &mut Vec<proc_macro2::TokenStream>,
 ) -> BTreeSet<usize> {
     if modulus == 1 {
         return BTreeSet::from([0]);
@@ -2810,15 +2799,23 @@ fn possible_len_residues<'a>(
             }
         },
         FieldLayout::NestedLayout { ty, .. } => {
-            children.push(ty);
+            children.push(quote!(<#ty as ::wheels::layout::LayoutBounds>::LEN_RESIDUES));
             BTreeSet::from([0])
         }
-        FieldLayout::FixedLayoutOption { .. } | FieldLayout::RemainderLayoutVec { .. } => {
-            (0..modulus).collect()
+        FieldLayout::FixedLayoutOption { ty, tagged } => {
+            children.push(quote!(<#ty as ::wheels::layout::LayoutBounds>::LEN_RESIDUES.optional()));
+            BTreeSet::from([usize::from(*tagged) % modulus])
+        }
+        FieldLayout::RemainderLayoutVec { ty } => {
+            children.push(quote!(<#ty as ::wheels::layout::LayoutBounds>::LEN_RESIDUES.repeated()));
+            BTreeSet::from([0])
         }
         FieldLayout::Vec { elem, flexible } => {
             let Some(elem_size) = elem.known_size() else {
-                return (0..modulus).collect();
+                let ty = elem.ty();
+                children
+                    .push(quote!(<#ty as ::wheels::layout::LayoutBounds>::LEN_RESIDUES.repeated()));
+                return BTreeSet::from([flexible.len_width % modulus]);
             };
             let capacity = flexible.capacity();
             let period = modulus / gcd(modulus, elem_size);

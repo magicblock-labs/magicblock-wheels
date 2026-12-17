@@ -274,7 +274,7 @@ pub(crate) fn expand_with_encoder(
         ),
         _ => (quote!(), quote!()),
     };
-    let (datalen_vars, min_len, encoded_len_expr) = match trailing_variable_field {
+    let (datalen_vars, min_len, encoded_len_expr) = match &trailing_variable_field {
         Some((field, tail)) => {
             let (header_size, max_payload_len) = tail.header_and_max_payload_len();
             let binding = StructEncoder::binding(field_count - 1);
@@ -283,7 +283,7 @@ pub(crate) fn expand_with_encoder(
                     len_width,
                     elem_size,
                 } => {
-                    let max_capacity = usize_lit(max_len_for_width(len_width));
+                    let max_capacity = usize_lit(max_len_for_width(*len_width));
                     quote! {
                         let len = #binding.len();
                         if len > #max_capacity {
@@ -387,11 +387,22 @@ pub(crate) fn expand_with_encoder(
             }
         }
     };
-    let layout_bounds_impl = if has_trailing_variable_field {
+    let layout_bounds_impl = if let Some((_, tail)) = &trailing_variable_field {
+        let set = quote!(::wheels::layout::LengthResidues);
+        let payload = match tail {
+            ComptimeOptionalLen::ArrayLen { elem_size, .. } => {
+                quote!(#set::of(#elem_size).repeated())
+            }
+            ComptimeOptionalLen::Option { value_size } => quote!(#set::of(#value_size).optional()),
+            ComptimeOptionalLen::NestedLayoutOption { ty } => {
+                quote!(<#ty as ::wheels::layout::LayoutBounds>::LEN_RESIDUES.optional())
+            }
+        };
         quote! {
             impl ::wheels::layout::LayoutBounds for #struct_name {
                 const MIN_DATA_LEN: usize = #struct_name::MIN_DATA_LEN;
                 const MAX_DATA_LEN: usize = #struct_name::MAX_DATA_LEN;
+                const LEN_RESIDUES: #set = #payload.shifted(#struct_name::MIN_DATA_LEN);
             }
         }
     } else {
