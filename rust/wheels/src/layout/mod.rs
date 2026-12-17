@@ -488,6 +488,35 @@ pub trait DataLayoutKind {
 /// #[variable_offset_layout(buffer_offset = 0)]
 /// struct Batch { #[remainder] entries: Vec<Entry> }
 /// ```
+///
+/// In a counted vector, the first row starts after the count header. Here it
+/// starts at offset 1, as declared. Each row occupies 11 bytes, so the second
+/// starts at byte 12 (offset 4 modulo 8).
+///
+/// ```compile_fail,E0080
+/// # extern crate alloc;
+/// use wheels::variable_offset_layout;
+/// #[variable_offset_layout(buffer_offset = 1)]
+/// struct Row { kind: u8, samples: [u16; 5] }
+/// #[variable_offset_layout(buffer_offset = 0)]
+/// struct Batch { #[flexible = 1] #[element_size = fixed] rows: Vec<Row> }
+/// ```
+///
+/// An eight-byte row preserves the offset of the first entry. That first
+/// entry must also be placed correctly for every value of the preceding fields.
+/// Here it starts at byte 2 for `None` and at byte 3 for `Some`.
+///
+/// ```compile_fail,E0080
+/// # extern crate alloc;
+/// use wheels::variable_offset_layout;
+/// #[variable_offset_layout(buffer_offset = 2)]
+/// struct Row { value: u64 }
+/// #[variable_offset_layout(buffer_offset = 0)]
+/// struct Batch {
+///     version: Option<u8>,
+///     #[flexible = 1] #[element_size = fixed] rows: Vec<Row>,
+/// }
+/// ```
 pub trait LayoutPlacement {
     /// `None` accepts every address. `Some(0..=7)` requires that byte offset.
     const BUFFER_OFFSET: Option<usize>;

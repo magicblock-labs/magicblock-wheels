@@ -201,25 +201,34 @@ pub(crate) fn expand_with_encoder(
             BufferOffset::Fixed(base),
             FieldLayout::FixedLayoutOption { ty, .. }
             | FieldLayout::NestedLayout { ty, .. }
-            | FieldLayout::RemainderLayoutVec { ty },
+            | FieldLayout::RemainderLayoutVec { ty }
+            | FieldLayout::Vec {
+                elem: VecElementKind::FixedSizeLayout { ty },
+                ..
+            },
         ) = (args.buffer_offset, field_layout)
         {
             // Count the headers before the child with all earlier payloads empty.
             // Adding an optional value or a vector entry must preserve that offset.
-            let mut header_bytes = usize::from(matches!(
-                field_layout,
-                FieldLayout::FixedLayoutOption { tagged: true, .. }
-            ));
-            let message =
-                format!("field `{field_ident}` places its child at an incompatible buffer offset");
-            let stride_check =
-                matches!(field_layout, FieldLayout::RemainderLayoutVec { .. }).then(|| {
-                    quote! {
-                        // Every entry must start at the same required offset as the first.
-                        assert!(matches!(<#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN,
-                            ::core::option::Option::Some(width) if width.is_multiple_of(8)), #message);
-                    }
-                });
+            let (mut header_bytes, is_vector) = match field_layout {
+                FieldLayout::Vec { flexible, .. } => (flexible.len_width, true),
+                FieldLayout::RemainderLayoutVec { .. } => (0, true),
+                FieldLayout::FixedLayoutOption { tagged, .. } => (usize::from(*tagged), false),
+                _ => (0, false),
+            };
+            let message = if is_vector {
+                format!("field `{field_ident}` cannot guarantee the declared buffer offset of its first entry")
+            } else {
+                format!("field `{field_ident}` places its child at an incompatible buffer offset")
+            };
+            let stride_check = is_vector.then(|| {
+                let child = quote!(#ty);
+                let message = format!("field `{field_ident}` cannot preserve the buffer offset of `{child}` for the second entry: packed entries with a numeric buffer_offset require a known encoded width divisible by 8");
+                quote! {
+                    assert!(matches!(<#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN,
+                        ::core::option::Option::Some(width) if width.is_multiple_of(8)), #message);
+                }
+            });
             let mut preceding_payloads = Vec::new();
             let mut other_fields = Vec::new();
             for field in &field_layouts[..index] {
@@ -247,12 +256,12 @@ pub(crate) fn expand_with_encoder(
                 #[doc = #doc]
                 const _: () = {
                     if let ::core::option::Option::Some(required) = <#ty as ::wheels::layout::LayoutPlacement>::BUFFER_OFFSET {
-                        #stride_check
                         assert!(#(required == #child_offsets)&&*, #message);
                         #(assert!(
                             ::wheels::layout::fixed_data_len::<#preceding_payloads>().is_multiple_of(8),
                             #message
                         );)*
+                        #stride_check
                     }
                 };
             });
