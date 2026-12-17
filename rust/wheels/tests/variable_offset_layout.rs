@@ -10,6 +10,61 @@ use wheels::{
 #[repr(align(8))]
 struct Aligned<const N: usize>([u8; N]);
 
+#[test]
+fn required_fixed_child_starts_at_its_declared_offset() {
+    #[fixed_offset_layout(buffer_offset = 1)]
+    struct Header {
+        version: u8,
+    }
+
+    #[variable_offset_layout(buffer_offset = 0)]
+    struct Record {
+        opcode: u8,
+        header: Header,
+        #[flexible = 2]
+        samples: Vec<u16>,
+    }
+
+    let record = Record {
+        opcode: 7,
+        header: Header { version: 3 },
+        samples: vec![42],
+    };
+    let mut bytes = Aligned([0; 6]);
+    assert!(record.encode_to(&mut bytes.0).unwrap().is_empty());
+    assert_eq!(bytes.0, [7, 3, 1, 0, 42, 0]);
+    let view = Record::decode(&bytes.0).unwrap();
+    assert_eq!(view.header().version(), 3);
+    assert_eq!(view.samples(), &[42]);
+}
+
+#[test]
+fn required_child_preserves_fixed_width_for_options_and_vectors() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Header {
+        version: u8,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Entry {
+        header: Header,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Batch {
+        selected: Option<Entry>,
+        #[flexible = 1]
+        #[element_size = fixed]
+        entries: Vec<Entry>,
+    }
+
+    assert_eq!(Entry::FIXED_DATA_LEN, Some(1));
+    let batch = Batch::decode(&[1, 7, 2, 11, 19]).unwrap();
+    assert_eq!(batch.selected().unwrap().header().version(), 7);
+    assert_eq!(batch.entries().len(), 2);
+    assert_eq!(batch.entries().get(1).unwrap().header().version(), 19);
+}
+
 #[variable_offset_layout(buffer_offset = any)]
 struct PubkeyArgs {
     payer: Address,
@@ -68,6 +123,34 @@ fn variable_layout_uses_the_commit_payload_remainder_without_padding_or_header()
     assert!(view.allow_undelegation());
     assert_eq!(view.payload_kind(), 1);
     assert_eq!(view.payload(), &[1, 2, 3]);
+}
+
+#[test]
+fn required_remainder_child_receives_the_exact_frame() {
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Instruction {
+        opcode: u8,
+        #[remainder]
+        args: CommitFinalizeArgs,
+    }
+
+    assert_eq!(Instruction::DATA_LEN_RANGE, (47, usize::MAX));
+    let instruction = Instruction {
+        opcode: 9,
+        args: CommitFinalizeArgs {
+            commit_seq: 1,
+            lamports: 0,
+            owner: Address::from([0; 32]),
+            allow_undelegation: true,
+            payload_kind: 3,
+            payload: vec![8, 9],
+        },
+    };
+    let bytes = instruction.encode().unwrap();
+    let view = Instruction::decode(&bytes).unwrap();
+    assert_eq!(view.args().bytes(), &bytes[1..]);
+    assert_eq!(view.args().payload(), &[8, 9]);
+    assert!(Instruction::decode(&bytes[..46]).is_err());
 }
 
 #[test]
@@ -728,6 +811,56 @@ struct PrefixEntry {
     id: u16,
     #[flexible = 1]
     payload: Vec<u8>,
+}
+
+#[test]
+fn flexible_option_in_a_fixed_parent_accepts_a_variable_offset_child() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Record {
+        #[flexible]
+        entry: Option<PrefixEntry>,
+    }
+
+    let entry = PrefixEntry {
+        id: 12,
+        payload: vec![5, 6],
+    };
+    let bytes = Record { entry: Some(entry) }.encode().unwrap();
+    assert_eq!(Record::MIN_DATA_LEN, 1);
+    assert_eq!(bytes, [1, 12, 0, 2, 5, 6]);
+    assert_eq!(
+        Record::decode(&bytes).unwrap().entry().unwrap().payload(),
+        &[5, 6]
+    );
+}
+
+#[test]
+fn required_child_delimits_itself_before_the_next_field() {
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Record {
+        prefix: Option<u8>,
+        entry: PrefixEntry,
+        nonce: u8,
+    }
+
+    assert_eq!(Record::DATA_LEN_RANGE, (5, 261));
+    for (prefix, payload) in [(None, vec![]), (Some(4), vec![5, 6])] {
+        let entry = PrefixEntry { id: 12, payload };
+        let child_bytes = entry.encode().unwrap();
+        let start = if prefix.is_some() { 2 } else { 1 };
+        let record = Record {
+            prefix,
+            entry,
+            nonce: 7,
+        };
+        let mut bytes = record.encode().unwrap();
+        assert_eq!(&bytes[start..bytes.len() - 1], child_bytes);
+        bytes.push(99);
+        let (view, rest) = Record::decode_prefix(&bytes).unwrap();
+        assert_eq!(view.entry().bytes().as_ptr(), bytes[start..].as_ptr());
+        assert_eq!(view.entry().payload(), record.entry.payload);
+        assert_eq!((view.nonce(), rest), (7, &[99][..]));
+    }
 }
 
 #[test]

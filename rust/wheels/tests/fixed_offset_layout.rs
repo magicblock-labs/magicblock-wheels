@@ -190,6 +190,228 @@ fn account_config_round_trips_and_mutates_scalar_fields() {
     assert_eq!(view.sponsored(), Some(true));
 }
 
+#[test]
+fn required_child_occupies_one_fixed_slot() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Record {
+        version: u8,
+        config: AccountConfig,
+        nonce: u8,
+    }
+
+    assert_eq!(Record::OFFSETS, [0, 1, 1 + AccountConfig::DATA_LEN]);
+    assert_eq!(Record::DATA_LEN, 2 + AccountConfig::DATA_LEN);
+    let mut config = AccountConfig {
+        enabled: true,
+        authority: Address::from([4; 32]),
+        sponsored: None,
+        threshold: 9,
+    };
+    let record = Record {
+        version: 1,
+        config: config.clone(),
+        nonce: 7,
+    };
+    let mut bytes = record.encode().unwrap();
+    assert_eq!(
+        &bytes[Record::OFFSET_CONFIG..Record::OFFSET_NONCE],
+        config.encode().unwrap()
+    );
+    let view = Record::decode(&bytes).unwrap();
+    assert_eq!(view.config().threshold(), 9);
+    assert_eq!(
+        view.config().bytes().as_ptr(),
+        bytes[Record::OFFSET_CONFIG..].as_ptr()
+    );
+
+    let tag = Record::OFFSET_CONFIG + AccountConfig::OFFSET_SPONSORED;
+    bytes[tag] = 2;
+    assert_eq!(
+        Record::decode(&bytes).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+    bytes[tag] = 0;
+    let storage = TestStorage::new(bytes);
+    config.threshold = 42;
+    let mut view = Record::decode_mut(&storage).unwrap();
+    view.config_mut().set(&config).unwrap();
+    let view = view.as_view();
+    assert_eq!(
+        (view.version(), view.config().threshold(), view.nonce()),
+        (1, 42, 7)
+    );
+}
+
+#[test]
+fn mutable_getters_after_a_required_child_follow_field_alignment() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Header {
+        version: u32,
+    }
+
+    #[fixed_offset_layout(buffer_offset = 0)]
+    struct Record {
+        header: Header,
+        counters: [u32; 3],
+        amount: u64,
+        tag: u8,
+        packed_amount: u64,
+    }
+
+    assert_eq!(Record::OFFSET_COUNTERS, 4);
+    assert_eq!(Record::OFFSET_AMOUNT, 16);
+    assert_eq!(Record::OFFSET_PACKED_AMOUNT, 25);
+    assert_eq!(Record::DATA_LEN, 33);
+    let storage = TestStorage::new(vec![0; Record::DATA_LEN]);
+    let mut view = Record::decode_mut(&storage).unwrap();
+    let counters: &mut [u32; 3] = view.counters_mut();
+    counters[1] = 42;
+    let amount: &mut u64 = view.amount_mut();
+    *amount = 7;
+    view.packed_amount_mut().set(9);
+    let view = view.as_view();
+    assert_eq!(view.counters(), &[0, 42, 0]);
+    assert_eq!((view.amount(), view.packed_amount()), (7, 9));
+}
+
+#[test]
+fn array_after_a_reserved_child_vector_keeps_its_copy_setter() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Entry {
+        id: [u8; 3],
+    }
+
+    #[fixed_offset_layout(buffer_offset = 0)]
+    struct Record {
+        #[capacity = 1]
+        entries: Vec<Entry>,
+        counters: [u32; 3],
+    }
+
+    assert_eq!(Record::OFFSET_COUNTERS, 4);
+    assert_eq!(Record::DATA_LEN, 16);
+    let storage = TestStorage::new(vec![0; Record::DATA_LEN]);
+    let mut view = Record::decode_mut(&storage).unwrap();
+    view.counters_mut().set([1, 2, 3]);
+    assert_eq!(view.as_view().counters(), &[1, 2, 3]);
+}
+
+#[test]
+fn required_child_getter_does_not_revisit_validated_entries() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use wheels::variable_offset_layout;
+
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Entry {
+        flag: Option<bool>,
+    }
+
+    // Each validation of a vector entry creates and drops its view.
+    static ENTRY_VIEWS_DROPPED: AtomicUsize = AtomicUsize::new(0);
+    impl Drop for EntryView<'_> {
+        fn drop(&mut self) {
+            ENTRY_VIEWS_DROPPED.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Header {
+        version: u8,
+        #[capacity = 32]
+        entries: Vec<Entry>,
+    }
+
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Record {
+        header: Header,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Packet {
+        header: Header,
+        nonce: u8,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Frame {
+        #[remainder]
+        header: Header,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct CountedHeader {
+        version: u8,
+        #[flexible = 1]
+        #[element_size = fixed]
+        entries: Vec<Entry>,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct CountedPacket {
+        header: CountedHeader,
+        nonce: u8,
+    }
+
+    #[variable_offset_layout(buffer_offset = any)]
+    struct Envelope {
+        #[remainder]
+        frame: Frame,
+    }
+
+    assert_eq!(Record::DATA_LEN, 66);
+    let mut bytes = [0; Record::DATA_LEN + 1];
+    bytes[..2].copy_from_slice(&[9, 32]); // version and entry count
+    bytes[Record::DATA_LEN] = 7; // Packet's nonce follows the header
+    let header_bytes = &bytes[..Record::DATA_LEN];
+
+    let record = Record::decode(header_bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(record.header().version(), 9);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
+    let packet = Packet::decode(&bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(packet.header().version(), 9);
+    assert_eq!(packet.header().bytes(), header_bytes);
+    assert_eq!(packet.nonce(), 7);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
+    let frame = Frame::decode(header_bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(frame.header().version(), 9);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
+    let packet = CountedPacket::decode(&bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(packet.header().version(), 9);
+    assert_eq!(packet.header().entries().len(), 32);
+    assert_eq!(packet.nonce(), 7);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
+    let envelope = Envelope::decode(header_bytes).unwrap();
+    assert_eq!(ENTRY_VIEWS_DROPPED.swap(0, Relaxed), 32);
+    assert_eq!(envelope.frame().header().version(), 9);
+    assert_eq!(ENTRY_VIEWS_DROPPED.load(Relaxed), 0);
+
+    bytes[Record::DATA_LEN - Entry::DATA_LEN] = 2; // invalid tag in the last entry
+    assert_eq!(
+        Record::decode(&bytes[..Record::DATA_LEN]).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+    assert_eq!(
+        Packet::decode(&bytes).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+    assert_eq!(
+        CountedPacket::decode(&bytes).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+    assert_eq!(
+        Frame::decode(&bytes[..Record::DATA_LEN]).unwrap_err(),
+        DataLayoutError::InvalidOptionTag
+    );
+}
+
 #[fixed_offset_layout(buffer_offset = any)]
 struct FixedNestedOptionArgs {
     header: u8,

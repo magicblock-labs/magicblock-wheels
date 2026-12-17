@@ -1,4 +1,4 @@
-use super::{Decodable, FixedSizeLayout};
+use super::{fixed_data_len, Decodable, LayoutBounds};
 use crate::DataLayoutError;
 
 ///
@@ -22,8 +22,9 @@ use crate::DataLayoutError;
 ///   `T::View<'a>` values without allocation.
 /// - Variable-size element layouts use `VariableLayoutSlice` instead.
 ///
-/// A `FixedLayoutSlice` contains only the active Vec payload: exactly
-/// `len * T::DATA_LEN` bytes. For fixed-capacity Vec fields in
+/// A `FixedLayoutSlice` contains exactly `len * element_width` bytes of active
+/// Vec payload. [`LayoutBounds::FIXED_DATA_LEN`] supplies the stride, including
+/// for a variable-offset element wrapping a fixed-width child. For fixed-capacity Vec fields in
 /// `fixed_offset_layout`, generated getters slice out only the active elements;
 /// reserved trailing storage remains part of the parent layout and is exposed
 /// separately through the generated `<field>_capacity()` method.
@@ -47,7 +48,7 @@ use crate::DataLayoutError;
 #[derive(Clone, Copy, Debug)]
 pub struct FixedLayoutSlice<'a, T>
 where
-    T: FixedSizeLayout,
+    T: Decodable + LayoutBounds,
 {
     bytes: &'a [u8],
     _marker: core::marker::PhantomData<T>,
@@ -55,14 +56,15 @@ where
 
 impl<'a, T> FixedLayoutSlice<'a, T>
 where
-    T: FixedSizeLayout,
+    T: Decodable + LayoutBounds,
 {
     pub fn new(bytes: &'a [u8]) -> Result<Self, DataLayoutError> {
-        if T::DATA_LEN == 0 || !bytes.len().is_multiple_of(T::DATA_LEN) {
+        let width = fixed_data_len::<T>();
+        if width == 0 || !bytes.len().is_multiple_of(width) {
             return Err(DataLayoutError::InvalidDataLength);
         }
 
-        for chunk in bytes.chunks_exact(T::DATA_LEN) {
+        for chunk in bytes.chunks_exact(width) {
             <T as Decodable>::decode(chunk)?;
         }
 
@@ -91,7 +93,7 @@ where
     }
 
     pub fn len(&self) -> usize {
-        self.bytes.len() / T::DATA_LEN
+        self.bytes.len() / fixed_data_len::<T>()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -103,8 +105,9 @@ where
             return None;
         }
 
-        let start = index * T::DATA_LEN;
-        let end = start + T::DATA_LEN;
+        let width = fixed_data_len::<T>();
+        let start = index * width;
+        let end = start + width;
         Some(
             <T as Decodable>::decode(&self.bytes[start..end])
                 .expect("validated fixed-size layout element"),
@@ -121,7 +124,7 @@ where
 
 pub struct FixedLayoutSliceIter<'a, T>
 where
-    T: FixedSizeLayout,
+    T: Decodable + LayoutBounds,
 {
     bytes: &'a [u8],
     _marker: core::marker::PhantomData<T>,
@@ -129,7 +132,7 @@ where
 
 impl<'a, T> Iterator for FixedLayoutSliceIter<'a, T>
 where
-    T: FixedSizeLayout,
+    T: Decodable + LayoutBounds,
 {
     type Item = T::View<'a>;
 
@@ -138,7 +141,7 @@ where
             return None;
         }
 
-        let (element, remaining) = self.bytes.split_at(T::DATA_LEN);
+        let (element, remaining) = self.bytes.split_at(fixed_data_len::<T>());
         self.bytes = remaining;
         Some(<T as Decodable>::decode(element).expect("validated fixed-size layout element"))
     }

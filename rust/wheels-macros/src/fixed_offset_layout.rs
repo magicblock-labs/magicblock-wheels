@@ -13,7 +13,7 @@ use syn::{
 pub(crate) const FIELD_ATTRIBUTES: &[&str] = &["capacity", "extendable", "flexible"];
 const LAYOUT_NAME: &str = "fixed_offset_layout";
 const UNSUPPORTED_FIELD_MESSAGE: &str =
-    "fixed_offset_layout fields must be bool, Pubkey, integer primitives, fixed-size arrays, or a final Option<T> containing a supported layout";
+    "fixed_offset_layout fields must be bool, Pubkey, integer primitives, fixed-size arrays, a fixed-size fixed-offset child, or a final Option<T> containing a supported layout";
 
 const MAX_LEN_WIDTH: usize = 8;
 
@@ -72,6 +72,9 @@ pub(crate) fn expand_with_encoder(
 
     let mut offset_expr = quote!(0usize);
     let mut offset_value = Some(0usize);
+    // Existing layouts use copy setters after a vector of child layouts.
+    // Resolve symbolic offsets for mutable getters only after a required child.
+    let mut after_required_child = false;
     let mut offsets = vec![quote!(0usize)];
 
     let mut fields_encode_expr = quote!();
@@ -178,9 +181,11 @@ pub(crate) fn expand_with_encoder(
         view_mut_methods.push(layout.gen_view_mut_methods(
             field_offset.clone(),
             offset_value,
+            after_required_child.then(|| quote!(#struct_name::#field_offset_const)),
             args.buffer_offset,
             field_ident,
         ));
+        after_required_child |= matches!(layout, FixedFieldKind::NestedLayout { .. });
 
         fields_encode_expr = layout.gen_field_encode(
             fields_encode_expr,
@@ -374,6 +379,12 @@ pub(crate) fn expand_with_encoder(
                 let view = unsafe { #view_name::__new_unchecked(bytes) };
                 Ok((view, remaining))
             }
+
+            #[inline(always)]
+            unsafe fn view_from_validated_frame(bytes: &[u8]) -> #view_name<'_> {
+                // SAFETY: The parent already validated the child at this address and framed its bytes.
+                unsafe { Self::decode_unchecked(bytes) }
+            }
         }
     };
     let layout_bounds_impl = if has_trailing_variable_field {
@@ -548,6 +559,9 @@ pub(crate) fn expand_with_encoder(
     let layout = quote! {
         #emitted_input
         #layout_placement
+        impl ::wheels::layout::DataLayoutKind for #struct_name {
+            const IS_FIXED: bool = true;
+        }
         #checks
 
         impl #struct_name {
@@ -655,6 +669,11 @@ enum FixedFieldKind {
         value: FixedValueKind,
         optional: Option<Optional>,
     },
+
+    /// A required fixed-offset child occupying exactly `T::DATA_LEN` bytes.
+    ///
+    /// - `header: Header`
+    NestedLayout { ty: Type },
 
     /// A final option containing a user-defined layout. Its getter returns `Some(child_view)` or `None`.
     ///
@@ -792,6 +811,10 @@ impl FixedFieldKind {
                     }),
                 }
             }
+            Self::NestedLayout { ty } => Ok(SlotLen {
+                expr: quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN),
+                value: None,
+            }),
             Self::NestedLayoutOption { ty, optional } => match optional {
                 Optional::Fixed => Ok(SlotLen {
                     expr: quote!((1usize + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN)),
@@ -833,6 +856,9 @@ impl FixedFieldKind {
                     None
                 }
             }
+            Self::NestedLayout { ty } => Some(quote!(
+                #ty: ::wheels::layout::FixedSizeLayout + ::wheels::layout::DataLayoutKind
+            )),
             Self::NestedLayoutOption {
                 ty,
                 optional: Optional::Fixed,
@@ -930,7 +956,7 @@ impl FixedFieldKind {
                     error: syn::Error::new(field_ident.span(), message),
                 }))
             }
-            Self::NestedLayoutOption { .. } => Ok(None),
+            Self::NestedLayout { .. } | Self::NestedLayoutOption { .. } => Ok(None),
             Self::Vec { elem, capacity } => {
                 let FixedVecElementKind::FixedValue(elem) = elem else {
                     return Ok(None);
@@ -998,23 +1024,38 @@ impl FixedFieldKind {
         parent: BufferOffset,
         field: &Ident,
     ) -> proc_macro2::TokenStream {
-        let (child, header, multiple_slots) = match self {
-            Self::NestedLayoutOption { ty, .. } => (ty, 1, false),
+        let (child, child_offset, multiple_slots) = match self {
+            Self::NestedLayout { ty } => (ty, offset.clone(), false),
+            Self::NestedLayoutOption { ty, optional } => {
+                let child_offset = quote!(#offset + 1);
+                if matches!(optional, Optional::Flexible) {
+                    return nested_offset_assertion(ty, field, parent, child_offset);
+                }
+                (ty, child_offset, false)
+            }
             Self::Vec {
                 elem: FixedVecElementKind::FixedSizeLayout { ty },
                 capacity,
             } if capacity.max_capacity() > 0 => {
-                (ty, capacity.header_size(), capacity.max_capacity() > 1)
+                let header = capacity.header_size();
+                (ty, quote!(#offset + #header), capacity.max_capacity() > 1)
             }
             _ => return quote!(),
         };
-        let first = nested_offset_assertion(child, field, parent, quote!(#offset + #header));
-        if !multiple_slots || parent == BufferOffset::Any {
-            return first;
-        }
         let doc = format!("Field `{field}`");
+        let first = nested_offset_assertion(child, field, parent, child_offset);
+        let message =
+            format!("field `{field}` requires a child struct declared with #[fixed_offset_layout]");
+        let slot_check = quote! {
+            #[doc = #doc]
+            const _: () = assert!(<#child as ::wheels::layout::FixedSizeLayout>::ALLOWS_FIXED_OFFSET_SLOT, #message);
+        };
+        if !multiple_slots || parent == BufferOffset::Any {
+            return quote!(#slot_check #first);
+        }
         let message = format!("field `{field}` has a stride that places its second child at an incompatible buffer offset");
         quote! {
+            #slot_check
             #first
             #[doc = #doc]
             const _: () = assert!(
@@ -1088,6 +1129,10 @@ impl FixedFieldKind {
                     Ok(end)
                 }
             }
+            Self::NestedLayout { ty } => quote! {
+                let end = #offset + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
+                <#ty as ::wheels::layout::Decodable>::decode(&bytes[#offset..end])?;
+            },
             Self::NestedLayoutOption {
                 ty,
                 optional: Optional::Fixed,
@@ -1237,6 +1282,13 @@ impl FixedFieldKind {
                     },
                 }
             }
+            Self::NestedLayout { ty } => quote! {
+                #fields_encode_expr
+                let end = #offset + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
+                if !::wheels::layout::Encodable::encode_to(#binding, &mut bytes[#offset..end])?.is_empty() {
+                    return Err(::wheels::DataLayoutError::InvalidDataLength);
+                }
+            },
             Self::NestedLayoutOption { ty, optional } => {
                 let value_size = quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN);
                 let encode_some = quote! {
@@ -1407,6 +1459,16 @@ impl FixedFieldKind {
                     }
                 }
             }
+            Self::NestedLayout { ty } => Ok(quote! {
+                #[inline(always)]
+                pub fn #field_ident(&self) -> <#ty as ::wheels::layout::Decodable>::View<'a> {
+                    let end = #offset + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
+                    // SAFETY: the parent validated the child at this offset on construction.
+                    unsafe {
+                        <#ty as ::wheels::layout::Decodable>::view_from_validated(&self.bytes()[#offset..end])
+                    }
+                }
+            }),
             Self::NestedLayoutOption { ty, optional } => {
                 let fixed_view = quote!(<#ty as ::wheels::layout::Decodable>::View<'a>);
                 let flexible_view = quote!(<#ty as ::wheels::layout::PrefixDecodable>::View<'a>);
@@ -1529,6 +1591,7 @@ impl FixedFieldKind {
         &self,
         offset: proc_macro2::TokenStream,
         offset_value: Option<usize>,
+        offset_after_child: Option<proc_macro2::TokenStream>,
         buffer_offset: BufferOffset,
         field_ident: &Ident,
     ) -> proc_macro2::TokenStream {
@@ -1576,6 +1639,21 @@ impl FixedFieldKind {
                             }
                         ),
                     )
+                } else if let (Some(field_offset), BufferOffset::Fixed(base), align @ 2..=8) =
+                    (offset_after_child, buffer_offset, value.align())
+                {
+                    // Rust resolves the child's DATA_LEN when evaluating the field offset.
+                    let access = quote!(<#ty as ::wheels::layout::FieldMut<'_, {
+                        (#base + #field_offset).is_multiple_of(#align)
+                    }>>);
+                    (
+                        quote!(#access::Handle),
+                        quote!(
+                            // SAFETY: The slot has the encoded width of the field. The
+                            // validated base and field offset determine its alignment.
+                            unsafe { #access::from_slot(#slot) }
+                        ),
+                    )
                 } else {
                     (
                         quote!(::wheels::layout::LayoutCopyMut<'_, #ty>),
@@ -1618,6 +1696,13 @@ impl FixedFieldKind {
                         quote!(::wheels::layout::LayoutOptionMut::new(#slot)),
                     )
                 }
+            }
+            Self::NestedLayout { ty } => {
+                let size = quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN);
+                (
+                    quote!(::wheels::layout::FixedLayoutMut<'_, #ty>),
+                    quote!(::wheels::layout::FixedLayoutMut::new(&mut self.borrowed[#offset..#offset + #size])),
+                )
             }
             Self::NestedLayoutOption {
                 ty,
@@ -1770,10 +1855,16 @@ fn parse_field_layout(field: &syn::Field, is_last_field: bool) -> syn::Result<Fi
         ));
     }
 
-    Ok(FixedFieldKind::Value {
-        value: parse_value_kind(ty, UNSUPPORTED_FIELD_MESSAGE)?,
-        optional: None,
-    })
+    match parse_value_kind(ty, UNSUPPORTED_FIELD_MESSAGE) {
+        Ok(value) => Ok(FixedFieldKind::Value {
+            value,
+            optional: None,
+        }),
+        Err(_) if matches!(ty, Type::Path(_)) => {
+            Ok(FixedFieldKind::NestedLayout { ty: ty.clone() })
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2021,7 +2112,6 @@ fn can_mut_borrow_value(
     let (Some(offset), BufferOffset::Fixed(buffer_offset)) = (offset, buffer_offset) else {
         return false;
     };
-
     (buffer_offset + offset) % align == 0
 }
 
