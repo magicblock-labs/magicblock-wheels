@@ -248,9 +248,9 @@ pub(crate) fn expand_with_encoder(
                 }
             }
             let (field_starts, children) = possible_start_residues(other_fields, 8);
-            let child_offsets = field_starts
-                .iter()
-                .map(|start| offset_after_children(base + start + header_bytes, &children, 8));
+            let child_offsets = field_starts.iter().map(|start| {
+                offset_after_children(base + start + header_bytes, &children, 8, &message)
+            });
             let doc = format!("Field `{field_ident}`");
             schema_checks.push(quote! {
                 #[doc = #doc]
@@ -2538,8 +2538,8 @@ fn validate_borrowed_field_alignment(
         }
         let residue = *aligned_residues.first().expect("single residue");
         if !children.is_empty() {
-            let offset = offset_after_children(residue, &children, align);
             let message = format!("field `{field_ident}` requires {align}-byte alignment after the preceding child layouts");
+            let offset = offset_after_children(residue, &children, align, &message);
             let doc = format!("Field `{field_ident}`");
             schema_checks.push(quote! {
                 #[doc = #doc]
@@ -2770,14 +2770,17 @@ fn offset_after_children(
     offset: usize,
     children: &[&Type],
     modulus: usize,
+    message: &str,
 ) -> proc_macro2::TokenStream {
     let offset = offset % modulus;
     if children.is_empty() {
         return quote!(#offset);
     }
-    let widths = children.iter().map(|ty| quote! {
-        <#ty as ::wheels::layout::LayoutBounds>::FIXED_DATA_LEN
-            .expect("a preceding child layout must have a fixed encoded width to prove field alignment") % #modulus
+    let widths = children.iter().map(|ty| {
+        quote! {
+            <#ty as ::wheels::layout::LayoutBounds>::LEN_RESIDUES
+                .single_modulo(#modulus).expect(#message)
+        }
     });
     quote!((#offset #(+ #widths)*) % #modulus)
 }
