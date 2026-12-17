@@ -493,8 +493,24 @@ pub const fn accepts_offset<T: LayoutPlacement>(offset: Option<usize>) -> bool {
     }
 }
 
-/// A layout with one encoded width. A `#[remainder] Option<T>` child needs a
-/// positive `DATA_LEN` so its bytes distinguish `Some` from `None`.
+/// Every value of this type encodes to exactly [`Self::DATA_LEN`] bytes.
+///
+/// Both struct layout macros can implement this trait when they can prove a
+/// single encoded width at compile time.
+///
+/// - **Indexing a vector.** In a variable-offset parent with
+///   `#[element_size = fixed] entries: Vec<Entry>`, [`FixedLayoutSlice::get`]
+///   locates entry `i` at byte `i * Entry::DATA_LEN` of the vector payload.
+///   With two-byte entries, `entries.get(5)` jumps to byte 10 without decoding
+///   the first five entries.
+/// - **Reserving a slot.** A fixed-offset parent uses `DATA_LEN` to size a child
+///   struct's slot. It also checks [`Self::ALLOWS_FIXED_OFFSET_SLOT`] and the
+///   child's [`LayoutPlacement`]. A struct declared with `#[variable_offset_layout]`
+///   can supply the width for vector indexing while remaining ineligible for
+///   a fixed-offset parent's reserved slot.
+///
+/// A `#[remainder] Option<T>` child needs a positive `DATA_LEN` so its bytes
+/// distinguish `Some` from `None`.
 ///
 /// ```compile_fail,E0080
 /// # extern crate alloc;
@@ -516,6 +532,7 @@ pub const fn accepts_offset<T: LayoutPlacement>(offset: Option<usize>) -> bool {
 /// struct Args { #[remainder] child: Option<Child> }
 /// ```
 pub trait FixedSizeLayout: Encodable + Decodable {
+    /// Encoded width of one value, in bytes.
     const DATA_LEN: usize;
 
     /// Whether a fixed-offset parent can reserve a slot of this width.
