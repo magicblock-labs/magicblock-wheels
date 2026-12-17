@@ -107,6 +107,7 @@
 //! - a required child struct, encoded directly with a borrowed view getter
 //! - tagged `Option<T>` containing a user-defined layout
 //! - `Vec<T>` for supported fixed-value element types except `bool`
+//! - `Vec<U16>`, `Vec<U32>`, and `Vec<U64>` for [unaligned integers](#vectors-of-unaligned-integers)
 //!
 //! The following shapes are intentionally not supported:
 //!
@@ -131,6 +132,46 @@
 //! User-defined `Option<T>` fields use tagged encoding and require a known
 //! [`LayoutBounds::FIXED_DATA_LEN`], including when `T` wraps another fixed-width
 //! child. They are not supported with `option = implicit`.
+//!
+//! ## Vectors of unaligned integers
+//!
+//! Solana's `U16`, `U32`, and `U64` store little-endian integers with one-byte
+//! alignment. Both layout macros can borrow a slice of these elements at any
+//! byte offset. Enable the `bytemuck` feature in the crate defining the layout.
+//!
+//! ```toml
+//! [dependencies]
+//! solana-zero-copy = { version = "1.3", features = ["bytemuck"] }
+//! ```
+//!
+//! Use `u64::from(value)`, `u32::from(value)`, or `u16::from(value)` to read a native integer.
+//!
+//! ```
+//! # extern crate alloc;
+//! use solana_zero_copy::unaligned::U64;
+//! use wheels::{layout::Decodable, variable_offset_layout};
+//!
+//! #[variable_offset_layout(buffer_offset = any)]
+//! struct Balances {
+//!     #[flexible = 1]
+//!     amounts: Vec<U64>,
+//! }
+//!
+//! let view = Balances::decode(&[1, 0x34, 0x12, 0, 0, 0, 0, 0, 0]).unwrap();
+//! let amounts: &[U64] = view.amounts();
+//! assert_eq!(u64::from(amounts[0]), 0x1234);
+//! ```
+//!
+//! The macros check the size and alignment of the resolved element type.
+//! For example, using a native integer under the name `U64` fails the alignment check.
+//!
+//! ```compile_fail,E0080
+//! # extern crate alloc;
+//! use wheels::variable_offset_layout;
+//! type U64 = u64;
+//! #[variable_offset_layout(buffer_offset = any)]
+//! struct Balances { #[flexible = 1] amounts: Vec<U64> }
+//! ```
 //!
 //! # Attribute Reference
 //!

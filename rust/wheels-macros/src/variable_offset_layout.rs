@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::{
     any_child_placement_assertion, comptime_checks, ensure_allow_dead_code, impl_where_clause,
-    is_bool, is_string, option_inner, parse_value_kind, strip_field_attr, usize_lit, vec_inner,
-    AccessMode, BufferOffset, FixedValueKind, StructEncoder, MAX_SUPPORTED_VEC_LEN,
+    is_bool, is_string, option_inner, parse_value_kind, parse_vec_value_kind, strip_field_attr,
+    usize_lit, vec_inner, AccessMode, BufferOffset, FixedValueKind, StructEncoder,
+    MAX_SUPPORTED_VEC_LEN,
 };
 use proc_macro2::Span;
 use quote::{format_ident, quote};
@@ -118,6 +119,7 @@ pub(crate) fn expand_with_encoder(
                 index + 1 == fields.named.len(),
                 args.option_encoding,
                 &mut implicit_option_index,
+                &mut schema_checks,
             )
         })
         .collect::<syn::Result<Vec<_>>>()?;
@@ -1945,6 +1947,7 @@ fn parse_field_layout(
     is_last: bool,
     option_encoding: StructOptionEncoding,
     implicit_option_index: &mut usize,
+    schema_checks: &mut Vec<proc_macro2::TokenStream>,
 ) -> syn::Result<FieldLayout> {
     let ty = &field.ty;
     let attribute = parse_field_attr(field)?;
@@ -1982,7 +1985,7 @@ fn parse_field_layout(
                 "String is not supported by variable_offset_layout",
             ));
         }
-        let value = parse_value_kind(elem_ty, UNSUPPORTED_FIELD_MESSAGE);
+        let value = parse_vec_value_kind(elem_ty, UNSUPPORTED_FIELD_MESSAGE, schema_checks);
         if attribute.remainder {
             return match value {
                 Ok(elem) if elem.size() == 0 => Err(syn::Error::new_spanned(
@@ -3020,13 +3023,7 @@ fn variable_getter_tokens(
                 // SAFETY: decoding validated this one-byte field.
                 unsafe { *self.bytes.as_ptr().add(#offset).cast::<#ty>() }
             }),
-            FixedValueKind::Integer { .. } => Ok(quote! {
-                // SAFETY: decoding validated this fixed-width field.
-                unsafe {
-                    core::ptr::read_unaligned(self.bytes.as_ptr().add(#offset).cast::<#ty>())
-                }
-            }),
-            FixedValueKind::Array { .. } => Ok(quote! {
+            FixedValueKind::Integer { .. } | FixedValueKind::Pod { .. } => Ok(quote! {
                 // SAFETY: decoding validated this fixed-width field.
                 unsafe {
                     core::ptr::read_unaligned(self.bytes.as_ptr().add(#offset).cast::<#ty>())

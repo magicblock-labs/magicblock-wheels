@@ -1,6 +1,9 @@
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote};
-use syn::{Attribute, Expr, ExprLit, GenericArgument, Lit, LitInt, PathArguments, Type, TypePath};
+use quote::{format_ident, quote, quote_spanned};
+use syn::{
+    spanned::Spanned, Attribute, Expr, ExprLit, GenericArgument, Lit, LitInt, PathArguments, Type,
+    TypePath,
+};
 
 /// The same encoder runs on fields borrowed from a struct or a named enum variant.
 pub(crate) struct StructEncoder {
@@ -172,6 +175,22 @@ pub(crate) enum AccessMode {
 }
 
 /// The built-in field types for which both macros know the size and alignment.
+///
+/// For a `Vec<T>` field, the macros classify each element by its type `T`.
+/// Here `U64` refers to `solana_zero_copy::unaligned::U64`.
+///
+/// | Field type | `ty` | Variant | `size` (bytes) | `align` (bytes) |
+/// | --- | --- | --- | ---: | ---: |
+/// | `u64` | `u64` | `Integer` | 8 | 8 |
+/// | `[u8; 32]` | `[u8; 32]` | `Pod` | 32 | 1 |
+/// | `[[u16; 2]; 4]` | `[[u16; 2]; 4]` | `Pod` | 16 | 2 |
+/// | `Vec<[u8; 8]>` | `[u8; 8]` | `Pod` | 8 | 1 |
+/// | `Vec<U64>` | `U64` | `Pod` | 8 | 1 |
+///
+/// When `#[flexible = 1] amounts: Vec<U64>` starts at byte 0, the count
+/// occupies byte 0. With three elements, their starting offsets are 1, 9,
+/// and 17. Each element occupies 8 bytes, giving a 24-byte payload and a
+/// 25-byte field including the count.
 #[derive(Clone)]
 pub(crate) enum FixedValueKind {
     /// A one-byte boolean, as in `enabled: bool`. Zero decodes as false.
@@ -183,11 +202,17 @@ pub(crate) enum FixedValueKind {
     /// A 32-byte Solana address, written as `Pubkey` or `Address`.
     Pubkey { ty: Type },
 
-    /// A fixed-length array of integers. The array can also contain other such arrays.
-    ///
-    /// - `nonce: [u8; 32]`
-    /// - `pairs: [[u16; 2]; 4]`
-    Array { ty: Type, size: usize, align: usize },
+    /// An integer array or a supported Solana unaligned vector element
+    /// accessed through its `bytemuck::Pod` representation.
+    Pod {
+        /// Rust type of one value. For a `Vec<T>` field, this is `T`.
+        ty: Type,
+        /// Encoded width of one value in bytes. In a vector this is the element stride.
+        size: usize,
+        /// Required alignment in bytes. A typed borrow must start at an address
+        /// that is a multiple of this value.
+        align: usize,
+    },
 }
 
 impl FixedValueKind {
@@ -196,7 +221,7 @@ impl FixedValueKind {
             Self::Bool { ty }
             | Self::Integer { ty, .. }
             | Self::Pubkey { ty }
-            | Self::Array { ty, .. } => ty,
+            | Self::Pod { ty, .. } => ty,
         }
     }
 
@@ -204,14 +229,14 @@ impl FixedValueKind {
         match self {
             Self::Bool { .. } => 1,
             Self::Pubkey { .. } => 32,
-            Self::Integer { size, .. } | Self::Array { size, .. } => *size,
+            Self::Integer { size, .. } | Self::Pod { size, .. } => *size,
         }
     }
 
     pub(crate) fn align(&self) -> usize {
         match self {
             Self::Bool { .. } | Self::Pubkey { .. } => 1,
-            Self::Integer { align, .. } | Self::Array { align, .. } => *align,
+            Self::Integer { align, .. } | Self::Pod { align, .. } => *align,
         }
     }
 
@@ -224,7 +249,7 @@ impl FixedValueKind {
     }
 
     pub(crate) fn needs_pod_bound(&self) -> bool {
-        matches!(self, Self::Pubkey { .. } | Self::Array { .. })
+        matches!(self, Self::Pubkey { .. } | Self::Pod { .. })
     }
 
     pub(crate) fn size_expr(&self) -> proc_macro2::TokenStream {
@@ -259,11 +284,65 @@ pub(crate) fn parse_value_kind(
     }
 
     let (size, align) = fixed_array_size_and_align(ty, unsupported_field_message)?;
-    Ok(FixedValueKind::Array {
+    Ok(FixedValueKind::Pod {
         ty: ty.clone(),
         size,
         align,
     })
+}
+
+pub(crate) fn parse_vec_value_kind(
+    ty: &Type,
+    unsupported_field_message: &str,
+    schema_checks: &mut Vec<TokenStream>,
+) -> syn::Result<FixedValueKind> {
+    let Some(size) = solana_unaligned_integer_size(ty) else {
+        return parse_value_kind(ty, unsupported_field_message);
+    };
+
+    // An imported name can be shadowed. Verify the representation used by
+    // the offset calculations and borrowed slice getters in the caller's crate.
+    let message =
+        format!("unaligned vector elements of this type must have size {size} and alignment 1");
+    schema_checks.push(quote_spanned! {ty.span()=>
+        const _: () = ::core::assert!(
+            ::core::mem::size_of::<#ty>() == #size && ::core::mem::align_of::<#ty>() == 1,
+            #message,
+        );
+    });
+    Ok(FixedValueKind::Pod {
+        ty: ty.clone(),
+        size,
+        align: 1,
+    })
+}
+
+fn solana_unaligned_integer_size(ty: &Type) -> Option<usize> {
+    let Type::Path(TypePath { qself: None, path }) = ty else {
+        return None;
+    };
+    if path
+        .segments
+        .iter()
+        .any(|segment| !segment.arguments.is_none())
+    {
+        return None;
+    }
+    let mut segments = path.segments.iter();
+    let name = &segments.next_back()?.ident;
+    if !path.is_ident(name)
+        && !segments
+            .map(|segment| &segment.ident)
+            .eq(["solana_zero_copy", "unaligned"])
+    {
+        return None;
+    }
+    match name.to_string().as_str() {
+        "U16" => Some(2),
+        "U32" => Some(4),
+        "U64" => Some(8),
+        _ => None,
+    }
 }
 
 pub(crate) fn ensure_allow_dead_code(attrs: &mut Vec<Attribute>) {

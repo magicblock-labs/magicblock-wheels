@@ -1,7 +1,8 @@
 use crate::common::{
     any_child_placement_assertion, comptime_checks, ensure_allow_dead_code, impl_where_clause,
-    is_bool, is_string, option_inner, parse_value_kind, strip_field_attr, usize_lit, vec_inner,
-    AccessMode, BufferOffset, FixedValueKind, StructEncoder, MAX_SUPPORTED_VEC_LEN,
+    is_bool, is_string, option_inner, parse_value_kind, parse_vec_value_kind, strip_field_attr,
+    usize_lit, vec_inner, AccessMode, BufferOffset, FixedValueKind, StructEncoder,
+    MAX_SUPPORTED_VEC_LEN,
 };
 use proc_macro2::Span;
 use quote::{format_ident, quote};
@@ -94,7 +95,7 @@ pub(crate) fn expand_with_encoder(
 
         let is_last_field = index + 1 == field_count;
 
-        let layout = parse_field_layout(field, is_last_field)?;
+        let layout = parse_field_layout(field, is_last_field, &mut schema_checks)?;
 
         strip_field_attr(&mut field.attrs, FIELD_ATTRIBUTES);
 
@@ -1761,7 +1762,11 @@ impl FixedFieldKind {
     }
 }
 
-fn parse_field_layout(field: &syn::Field, is_last_field: bool) -> syn::Result<FixedFieldKind> {
+fn parse_field_layout(
+    field: &syn::Field,
+    is_last_field: bool,
+    schema_checks: &mut Vec<proc_macro2::TokenStream>,
+) -> syn::Result<FixedFieldKind> {
     let ty = &field.ty;
     let attribute = parse_field_attr(field, is_last_field)?;
 
@@ -1799,7 +1804,7 @@ fn parse_field_layout(field: &syn::Field, is_last_field: bool) -> syn::Result<Fi
                 "String is not supported by fixed_offset_layout",
             ));
         } else {
-            match parse_value_kind(elem_ty, UNSUPPORTED_FIELD_MESSAGE) {
+            match parse_vec_value_kind(elem_ty, UNSUPPORTED_FIELD_MESSAGE, schema_checks) {
                 Ok(value) => FixedVecElementKind::FixedValue(value),
                 Err(_) => FixedVecElementKind::FixedSizeLayout {
                     ty: elem_ty.clone(),
@@ -2157,13 +2162,7 @@ fn getter_tokens(
                 // SAFETY: this fixed field lies within the validated prefix.
                 unsafe { *self.__prefix_ptr().add(#offset) != 0 }
             }),
-            FixedValueKind::Integer { .. } => Ok(quote! {
-                // SAFETY: this fixed field lies within the validated prefix.
-                unsafe {
-                    core::ptr::read_unaligned(self.__prefix_ptr().add(#offset).cast::<#ty>())
-                }
-            }),
-            FixedValueKind::Array { .. } => Ok(quote! {
+            FixedValueKind::Integer { .. } | FixedValueKind::Pod { .. } => Ok(quote! {
                 // SAFETY: this fixed field lies within the validated prefix.
                 unsafe {
                     core::ptr::read_unaligned(self.__prefix_ptr().add(#offset).cast::<#ty>())
