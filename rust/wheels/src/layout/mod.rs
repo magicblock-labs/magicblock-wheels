@@ -90,7 +90,7 @@
 //! | `Vec<T>` of supported scalar/key types | Uses `#[capacity = N]` to reserve space for `N` elements. Views expose active `len` and a `<field>_capacity()` method. | Uses `#[flexible = N]` to encode only active elements. Views return borrowed slices like `&[T]`. |
 //! | Extendable `Vec<T>` | Allowed only as the final field with `#[extendable = N]`, where `N` can be `1..=8`. Stores the count and capacity, followed by the reserved slots. Canonical `encode()` sets capacity to the count. | `#[extendable = N]` is exclusive to fixed-offset layouts. Variable-offset vectors store only active elements. `#[flexible = N]` writes an `N`-byte count before them. A final `#[remainder]` vector extends to the end of the supplied slice and omits the count. |
 //! | `Vec<T>` of user-defined layout types | Child structs must declare `#[fixed_offset_layout]` and implement `FixedSizeLayout`. Uses `#[capacity = N]` or final `#[extendable = N]`. Fixed-capacity getters return [`FixedLayoutSlice`]; final extendable getters return [`ExtendableVec`]. | Counted vectors use `#[element_size = fixed]` for [`FixedLayoutSlice`] or `#[element_size = variable]` for [`VariableLayoutSlice`]. A final `#[remainder]` vector of self-delimiting children returns [`VariableLayoutSlice`] for either width. |
-//! | `Option<T>` of a user-defined layout | Must be the final field. A normal option requires a fixed-offset child struct with `DATA_LEN` and reserves a tag plus `T::DATA_LEN` bytes. With `#[flexible]`, `T: Encodable + PrefixDecodable + LayoutBounds` may have variable size. `None` occupies one tag byte and `Some` adds the encoded payload. | Requires `T: FixedSizeLayout`; uses tagged encoding and dynamically advances later field offsets. It is not supported with `option = implicit`. |
+//! | `Option<T>` of a user-defined layout | Must be the final field. A normal option requires a fixed-offset child struct with `DATA_LEN` and reserves a tag plus `T::DATA_LEN` bytes. With `#[flexible]`, `T: Encodable + PrefixDecodable + LayoutBounds` may have variable size. `None` occupies one tag byte and `Some` adds the encoded payload. | Requires a child with one known encoded width. Uses tagged encoding and dynamically advances later field offsets. It is not supported with `option = implicit`. |
 //! | Mutation | `decode_mut(storage)` is generated for every fixed layout. Fixed-capacity Vec fields return [`FixedCapacityVec`] and can grow active `len` up to schema capacity without resizing storage. Final extendable Vec fields return [`ExtendableVec`] and may resize storage. | Not currently generated. |
 //! | Prefix decoding | All fixed-offset layouts implement [`PrefixDecodable`]. Use `decode_prefix()` to read one record and return the remaining bytes. | Normal layouts implement [`PrefixDecodable`]. Layouts using `#[remainder]` or `option = implicit` need exact framing and implement [`Decodable`]. |
 //! | [Alignment Requirement](#alignment-requirement) | Check the address of the borrowed payload at its fixed offset. | Check every position the borrowed payload can occupy as earlier fields change length. |
@@ -128,8 +128,9 @@
 //! [`variable_offset_layout!`](crate::variable_offset_layout) supports `Vec<T>`
 //! where `T` is a user-defined layout type. Counted vectors must choose
 //! `#[element_size = fixed]` or `#[element_size = variable]` explicitly.
-//! User-defined `Option<T>` fields use tagged encoding and require
-//! `T: FixedSizeLayout`; they are not supported with `option = implicit`.
+//! User-defined `Option<T>` fields use tagged encoding and require a known
+//! [`LayoutBounds::FIXED_DATA_LEN`], including when `T` wraps another fixed-width
+//! child. They are not supported with `option = implicit`.
 //!
 //! # Attribute Reference
 //!
@@ -502,14 +503,15 @@ pub const fn accepts_offset<T: LayoutPlacement>(offset: Option<usize>) -> bool {
 ///   `#[element_size = fixed] entries: Vec<Entry>`, [`FixedLayoutSlice::get`]
 ///   locates entry `i` at byte `i * Entry::DATA_LEN` of the vector payload.
 ///   With two-byte entries, `entries.get(5)` jumps to byte 10 without decoding
-///   the first five entries.
+///   the first five entries. A variable-offset struct wrapping a fixed-width
+///   child can supply the same stride through [`LayoutBounds::FIXED_DATA_LEN`].
 /// - **Reserving a slot.** A fixed-offset parent uses `DATA_LEN` to size a child
 ///   struct's slot. It also checks [`Self::ALLOWS_FIXED_OFFSET_SLOT`] and the
 ///   child's [`LayoutPlacement`]. A struct declared with `#[variable_offset_layout]`
 ///   can supply the width for vector indexing while remaining ineligible for
 ///   a fixed-offset parent's reserved slot.
 ///
-/// A `#[remainder] Option<T>` child needs a positive `DATA_LEN` so its bytes
+/// A `#[remainder] Option<T>` child needs a positive encoded width so its bytes
 /// distinguish `Some` from `None`.
 ///
 /// ```compile_fail,E0080
@@ -523,7 +525,7 @@ pub const fn accepts_offset<T: LayoutPlacement>(offset: Option<usize>) -> bool {
 ///
 /// A child whose encoded size varies cannot provide that fixed width.
 ///
-/// ```compile_fail,E0277
+/// ```compile_fail,E0080
 /// # extern crate alloc;
 /// use wheels::variable_offset_layout;
 /// #[variable_offset_layout(buffer_offset = any)]
@@ -534,6 +536,16 @@ pub const fn accepts_offset<T: LayoutPlacement>(offset: Option<usize>) -> bool {
 pub trait FixedSizeLayout: Encodable + Decodable {
     /// Encoded width of one value, in bytes.
     const DATA_LEN: usize;
+
+    /// Returns a child view over a slot already validated by its parent.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must contain exactly one valid `Self` at a compatible address.
+    #[doc(hidden)]
+    unsafe fn view_from_validated(bytes: &[u8]) -> Self::View<'_> {
+        Self::decode(bytes).expect("validated fixed-size layout")
+    }
 
     /// Whether a fixed-offset parent can reserve a slot of this width.
     /// A `#[variable_offset_layout]` struct can have a known width today while
@@ -589,6 +601,13 @@ pub trait LayoutBounds {
     } else {
         None
     };
+}
+
+/// Encoded stride for a field that requires a fixed-width child.
+#[doc(hidden)]
+#[inline(always)]
+pub const fn fixed_data_len<T: LayoutBounds>() -> usize {
+    const { T::FIXED_DATA_LEN.expect("this field requires a child with a fixed encoded width") }
 }
 
 impl<T> LayoutBounds for T

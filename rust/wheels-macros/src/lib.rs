@@ -339,12 +339,12 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     slices.
 ///   - A counted `Vec<T>` of user-defined layout elements requires
 ///     `#[element_size = fixed]` or `#[element_size = variable]`.
-///     With `fixed`, `T` must implement `FixedSizeLayout` and generated views
-///     return `FixedLayoutSlice<'_, T>`. With `variable`, `T` must implement
+///     With `fixed`, `T` must have one known, nonzero encoded width and generated
+///     views return `FixedLayoutSlice<'_, T>`. With `variable`, `T` must implement
 ///     `Encodable`, `PrefixDecodable`, and `LayoutBounds`, and generated views
 ///     return `VariableLayoutSlice<'_, T>`.
 ///   - `Option<T>` for a user-defined layout type is supported when `T`
-///     implements `FixedSizeLayout`. By default, a tag tells the decoder whether
+///     has one known encoded width. By default, a tag tells the decoder whether
 ///     the child follows. Other fields may follow the option because the decoder
 ///     computes their offsets after reading the tag and any child payload.
 ///     A final `#[remainder]` option omits the tag. Child layouts are not
@@ -385,7 +385,7 @@ pub fn fixed_offset_layout(attr: TokenStream, item: TokenStream) -> TokenStream 
 ///       Variable-width children must accept `buffer_offset = any`. A child with a
 ///       numeric offset requires a compatible first position and a stride divisible by eight.
 ///     - `Option<T>` stores zero bytes for `None` and exactly one payload for `Some`.
-///       Use a built-in fixed-size value or a `FixedSizeLayout` child with a nonzero
+///       Use a built-in fixed-size value or a child with a known, nonzero
 ///       encoded width. Any other number of remaining bytes is invalid.
 ///     - For `version: u8` followed by `#[remainder] value: Option<u16>`, `[7]`
 ///       encodes `None`, `[7, 0, 0]` encodes `Some(0)`, and `[7, 42, 0]` encodes

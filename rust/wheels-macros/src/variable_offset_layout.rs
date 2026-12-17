@@ -21,7 +21,7 @@ pub(crate) const FIELD_ATTRIBUTES: &[&str] = &[
 ];
 const LAYOUT_NAME: &str = "variable_offset_layout";
 const UNSUPPORTED_FIELD_MESSAGE: &str =
-    "variable_offset_layout fields must be bool, Pubkey, integer primitives, fixed-size arrays of integer primitives, or Option<T> where T implements FixedSizeLayout";
+    "variable_offset_layout fields must be bool, Pubkey, integer primitives, fixed-size arrays of integer primitives, or Option<T> with a fixed-width payload";
 const MAX_LEN_WIDTH: usize = 8;
 
 /// Builds the encoder, decoder, and read-only view for a variable-offset layout.
@@ -154,14 +154,26 @@ pub(crate) fn expand_with_encoder(
         let field_ident = field.ident.as_ref().expect("named field");
         let is_last = index + 1 == field_layouts.len();
 
-        if let FieldLayout::FixedLayoutOption { ty, tagged: false } = field_layout {
+        if let FieldLayout::FixedLayoutOption { ty, .. }
+        | FieldLayout::Vec {
+            elem: VecElementKind::FixedSizeLayout { ty },
+            ..
+        } = field_layout
+        {
             let doc = format!("Field `{field_ident}`");
-            let message = format!(
-                "#[remainder] Option field `{field_ident}` requires a nonzero encoded payload size"
-            );
+            let check = if matches!(
+                field_layout,
+                FieldLayout::FixedLayoutOption { tagged: true, .. }
+            ) {
+                quote!(let _ = ::wheels::layout::fixed_data_len::<#ty>();)
+            } else {
+                let message =
+                    format!("field `{field_ident}` requires a nonzero encoded payload size");
+                quote!(assert!(::wheels::layout::fixed_data_len::<#ty>() > 0, #message);)
+            };
             schema_checks.push(quote! {
                 #[doc = #doc]
-                const _: () = assert!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN > 0, #message);
+                const _: () = { #check };
             });
         }
         if let FieldLayout::RemainderLayoutVec { ty } = field_layout {
@@ -238,7 +250,7 @@ pub(crate) fn expand_with_encoder(
                         #stride_check
                         assert!(#(required == #child_offsets)&&*, #message);
                         #(assert!(
-                            <#preceding_payloads as ::wheels::layout::FixedSizeLayout>::DATA_LEN.is_multiple_of(8),
+                            ::wheels::layout::fixed_data_len::<#preceding_payloads>().is_multiple_of(8),
                             #message
                         );)*
                     }
@@ -633,7 +645,7 @@ impl VecElementKind {
         match self {
             Self::FixedValue(value) => value.size_expr(),
             Self::FixedSizeLayout { ty } => {
-                quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN)
+                quote!(::wheels::layout::fixed_data_len::<#ty>())
             }
             Self::VariableSizeLayout { ty } => {
                 quote!(<#ty as ::wheels::layout::LayoutBounds>::MAX_DATA_LEN)
@@ -711,7 +723,7 @@ impl FieldLayout {
             )),
             Self::FixedLayoutOption { ty, tagged } => {
                 let header = usize::from(*tagged);
-                let width = quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN);
+                let width = quote!(::wheels::layout::fixed_data_len::<#ty>());
                 Err((
                     (quote!(#header), Some(header)),
                     (quote!(#header + #width), None),
@@ -769,7 +781,7 @@ impl FieldLayout {
                 quote! {
                     len += #header;
                     if #binding.is_some() {
-                        len += <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
+                        len += ::wheels::layout::fixed_data_len::<#ty>();
                     }
                 }
             }
@@ -965,7 +977,7 @@ impl FieldLayout {
                 offset = bytes.len() - remaining.len();
             },
             Self::FixedLayoutOption { ty, tagged: false } => validate_remainder_option(
-                quote!(<#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN),
+                quote!(::wheels::layout::fixed_data_len::<#ty>()),
                 quote!(<#ty as ::wheels::layout::Decodable>::decode(&bytes[offset..])?;),
             ),
             Self::FixedLayoutOption { ty, tagged: true } => quote! {
@@ -985,7 +997,7 @@ impl FieldLayout {
                     1 => {
                         let data_offset = offset + 1;
                         let end = data_offset
-                            + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
+                            + ::wheels::layout::fixed_data_len::<#ty>();
                         if end > bytes.len() {
                             ::pinocchio_log::log!(
                                 "Truncated payload for field {}: need {} bytes, have {}",
@@ -1239,7 +1251,7 @@ impl FieldLayout {
                 quote! {
                     #write_tag
                     if let core::option::Option::Some(value) = #binding {
-                        let end = offset + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
+                        let end = offset + ::wheels::layout::fixed_data_len::<#ty>();
                         let remaining = ::wheels::layout::Encodable::encode_to(value, &mut bytes[offset..end])?;
                         if !remaining.is_empty() {
                             return Err(::wheels::DataLayoutError::InvalidDataLength);
@@ -1359,18 +1371,18 @@ impl FieldLayout {
                     quote!(#ty: #decode + ::wheels::layout::Encodable + ::wheels::layout::LayoutBounds + ::wheels::layout::LayoutPlacement),
                 )
             }
-            Self::FixedLayoutOption { ty, .. } => {
-                Some(quote!(#ty: ::wheels::layout::FixedSizeLayout))
-            }
+            Self::FixedLayoutOption { ty, .. } => Some(
+                quote!(#ty: ::wheels::layout::Encodable + ::wheels::layout::Decodable + ::wheels::layout::LayoutBounds),
+            ),
             Self::Vec { elem, .. } => {
                 let ty = elem.ty();
                 match elem {
                     VecElementKind::FixedValue(_) if elem.needs_pod_bound() => {
                         Some(quote!(#ty: ::bytemuck::Pod))
                     }
-                    VecElementKind::FixedSizeLayout { .. } => {
-                        Some(quote!(#ty: ::wheels::layout::FixedSizeLayout))
-                    }
+                    VecElementKind::FixedSizeLayout { .. } => Some(
+                        quote!(#ty: ::wheels::layout::Encodable + ::wheels::layout::Decodable + ::wheels::layout::LayoutBounds),
+                    ),
                     VecElementKind::VariableSizeLayout { .. } => Some(
                         quote!(#ty: ::wheels::layout::Encodable + ::wheels::layout::PrefixDecodable + ::wheels::layout::LayoutBounds),
                     ),
@@ -1730,7 +1742,7 @@ impl FieldLayout {
                         use core::option::Option::{None, Some};
                         if #absent { return None; }
                         let start = offset + #header;
-                        let end = start + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
+                        let end = start + ::wheels::layout::fixed_data_len::<#ty>();
                         Some(
                             <#ty as ::wheels::layout::Decodable>::decode(
                                 &self.bytes[start..end],

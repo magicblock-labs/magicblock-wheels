@@ -387,6 +387,12 @@ pub(crate) fn expand_with_encoder(
         quote! {
             impl ::wheels::layout::FixedSizeLayout for #struct_name {
                 const DATA_LEN: usize = #struct_name::DATA_LEN;
+
+                #[inline(always)]
+                unsafe fn view_from_validated(bytes: &[u8]) -> #view_name<'_> {
+                    // SAFETY: the caller has already validated this exact child slot.
+                    unsafe { Self::decode_unchecked(bytes) }
+                }
             }
         }
     };
@@ -1452,8 +1458,10 @@ impl FixedFieldKind {
                 #[inline(always)]
                 pub fn #field_ident(&self) -> <#ty as ::wheels::layout::Decodable>::View<'a> {
                     let end = #offset + <#ty as ::wheels::layout::FixedSizeLayout>::DATA_LEN;
-                    <#ty as ::wheels::layout::Decodable>::decode(&self.bytes()[#offset..end])
-                        .expect("validated nested layout field")
+                    // SAFETY: the parent validated the child at this offset on construction.
+                    unsafe {
+                        <#ty as ::wheels::layout::FixedSizeLayout>::view_from_validated(&self.bytes()[#offset..end])
+                    }
                 }
             }),
             Self::NestedLayoutOption { ty, optional } => {
@@ -2080,11 +2088,14 @@ fn can_mut_borrow_value(
         return false;
     }
 
-    let (Some(offset), BufferOffset::Fixed(buffer_offset)) = (offset, buffer_offset) else {
+    let BufferOffset::Fixed(buffer_offset) = buffer_offset else {
         return false;
     };
-
-    (buffer_offset + offset) % align == 0
+    match offset {
+        Some(offset) => (buffer_offset + offset) % align == 0,
+        // After a nested child, the generated assertion proves alignment for borrowed getters.
+        None => matches!(value.access_mode(), AccessMode::Ref),
+    }
 }
 
 fn nested_offset_assertion(
