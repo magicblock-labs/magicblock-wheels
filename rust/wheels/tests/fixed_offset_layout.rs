@@ -243,7 +243,7 @@ fn required_child_occupies_one_fixed_slot() {
 }
 
 #[test]
-fn aligned_array_after_a_required_child_can_be_mutated_by_reference() {
+fn mutable_getters_after_a_required_child_follow_field_alignment() {
     #[fixed_offset_layout(buffer_offset = any)]
     struct Header {
         version: u32,
@@ -253,15 +253,47 @@ fn aligned_array_after_a_required_child_can_be_mutated_by_reference() {
     struct Record {
         header: Header,
         counters: [u32; 3],
+        amount: u64,
+        tag: u8,
+        packed_amount: u64,
+    }
+
+    assert_eq!(Record::OFFSET_COUNTERS, 4);
+    assert_eq!(Record::OFFSET_AMOUNT, 16);
+    assert_eq!(Record::OFFSET_PACKED_AMOUNT, 25);
+    assert_eq!(Record::DATA_LEN, 33);
+    let storage = TestStorage::new(vec![0; Record::DATA_LEN]);
+    let mut view = Record::decode_mut(&storage).unwrap();
+    let counters: &mut [u32; 3] = view.counters_mut();
+    counters[1] = 42;
+    let amount: &mut u64 = view.amount_mut();
+    *amount = 7;
+    view.packed_amount_mut().set(9);
+    let view = view.as_view();
+    assert_eq!(view.counters(), &[0, 42, 0]);
+    assert_eq!((view.amount(), view.packed_amount()), (7, 9));
+}
+
+#[test]
+fn array_after_a_reserved_child_vector_keeps_its_copy_setter() {
+    #[fixed_offset_layout(buffer_offset = any)]
+    struct Entry {
+        id: [u8; 3],
+    }
+
+    #[fixed_offset_layout(buffer_offset = 0)]
+    struct Record {
+        #[capacity = 1]
+        entries: Vec<Entry>,
+        counters: [u32; 3],
     }
 
     assert_eq!(Record::OFFSET_COUNTERS, 4);
     assert_eq!(Record::DATA_LEN, 16);
     let storage = TestStorage::new(vec![0; Record::DATA_LEN]);
     let mut view = Record::decode_mut(&storage).unwrap();
-    let counters: &mut [u32; 3] = view.counters_mut();
-    counters[1] = 42;
-    assert_eq!(view.as_view().counters(), &[0, 42, 0]);
+    view.counters_mut().set([1, 2, 3]);
+    assert_eq!(view.as_view().counters(), &[1, 2, 3]);
 }
 
 #[test]

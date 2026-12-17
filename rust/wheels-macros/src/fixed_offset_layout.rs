@@ -72,6 +72,9 @@ pub(crate) fn expand_with_encoder(
 
     let mut offset_expr = quote!(0usize);
     let mut offset_value = Some(0usize);
+    // Existing layouts use copy setters after a vector of child layouts.
+    // Resolve symbolic offsets for mutable getters only after a required child.
+    let mut after_required_child = false;
     let mut offsets = vec![quote!(0usize)];
 
     let mut fields_encode_expr = quote!();
@@ -178,9 +181,11 @@ pub(crate) fn expand_with_encoder(
         view_mut_methods.push(layout.gen_view_mut_methods(
             field_offset.clone(),
             offset_value,
+            after_required_child.then(|| quote!(#struct_name::#field_offset_const)),
             args.buffer_offset,
             field_ident,
         ));
+        after_required_child |= matches!(layout, FixedFieldKind::NestedLayout { .. });
 
         fields_encode_expr = layout.gen_field_encode(
             fields_encode_expr,
@@ -1586,6 +1591,7 @@ impl FixedFieldKind {
         &self,
         offset: proc_macro2::TokenStream,
         offset_value: Option<usize>,
+        offset_after_child: Option<proc_macro2::TokenStream>,
         buffer_offset: BufferOffset,
         field_ident: &Ident,
     ) -> proc_macro2::TokenStream {
@@ -1631,6 +1637,21 @@ impl FixedFieldKind {
                             unsafe {
                                 &mut *self.borrowed.as_mut_ptr().add(#offset).cast::<#ty>()
                             }
+                        ),
+                    )
+                } else if let (Some(field_offset), BufferOffset::Fixed(base), align @ 2..=8) =
+                    (offset_after_child, buffer_offset, value.align())
+                {
+                    // Rust resolves the child's DATA_LEN when evaluating the field offset.
+                    let access = quote!(<#ty as ::wheels::layout::FieldMut<'_, {
+                        (#base + #field_offset).is_multiple_of(#align)
+                    }>>);
+                    (
+                        quote!(#access::Handle),
+                        quote!(
+                            // SAFETY: The slot has the encoded width of the field. The
+                            // validated base and field offset determine its alignment.
+                            unsafe { #access::from_slot(#slot) }
                         ),
                     )
                 } else {
@@ -2088,14 +2109,10 @@ fn can_mut_borrow_value(
         return false;
     }
 
-    let BufferOffset::Fixed(buffer_offset) = buffer_offset else {
+    let (Some(offset), BufferOffset::Fixed(buffer_offset)) = (offset, buffer_offset) else {
         return false;
     };
-    match offset {
-        Some(offset) => (buffer_offset + offset) % align == 0,
-        // After a nested child, the generated assertion proves alignment for borrowed getters.
-        None => matches!(value.access_mode(), AccessMode::Ref),
-    }
+    (buffer_offset + offset) % align == 0
 }
 
 fn nested_offset_assertion(

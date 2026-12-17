@@ -293,6 +293,13 @@
 //! | `#[capacity = N] Vec<T>` | [`FixedCapacityVec`] | Can `push`, `pop`, `set`, `truncate`, and `clear` active elements up to schema capacity `N`; it never resizes storage.<br><br>`view.items_mut().push(item)?;` |
 //! | Final `#[extendable = N] Vec<T>` | [`ExtendableVec`] | Can `push`, `extend_from_slice`, `pop`, `set`, `truncate`, and `clear`; it may resize storage to grow capacity because the field is trailing.<br><br>`view.tail_mut().push(item)?;` |
 //!
+//! With a numeric `buffer_offset`, a required `header: Header` contributes
+//! `Header::DATA_LEN` to the next field's offset. For example, a `u64` at
+//! byte 8 of an eight-byte-aligned record supports `*view.amount_mut() = 42`.
+//! At byte 9 the same field uses `view.amount_mut().set(42)`.
+//! Existing layouts where only a reserved vector of child structs determines
+//! the offset retain their copy setter, even when the field happens to be aligned.
+//!
 //! In other words, only a trailing extendable Vec can expand its backing
 //! capacity. A non-trailing fixed-capacity Vec can still expand its active
 //! length, but only up to the capacity reserved by the schema.
@@ -375,6 +382,8 @@ pub use fixed_slice::{FixedLayoutSlice, FixedLayoutSliceIter};
 pub use storage::{
     LayoutStorage, LayoutStorageMut, LayoutStorageMutUnchecked, LayoutWriteGuard, MaxLenStorage,
 };
+#[doc(hidden)]
+pub use value_mut::FieldMut;
 pub use value_mut::{
     FixedLayoutMut, FixedLayoutOptionMut, FlexibleLayoutOptionMut, FlexibleOptionBytes,
     LayoutBoolMut, LayoutBoolOptionMut, LayoutCopyMut, LayoutOptionMut,

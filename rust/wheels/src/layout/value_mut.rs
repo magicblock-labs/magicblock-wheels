@@ -58,6 +58,38 @@ impl<'a, T: Pod> LayoutCopyMut<'a, T> {
     }
 }
 
+/// Selects a mutable getter when a preceding child's encoded width determines alignment.
+#[doc(hidden)]
+pub trait FieldMut<'a, const ALIGNED: bool>: Pod {
+    type Handle;
+
+    /// # Safety
+    ///
+    /// `bytes` must contain exactly one encoded `Self`. When `ALIGNED` is true,
+    /// its starting address must also be aligned for `Self`.
+    unsafe fn from_slot(bytes: &'a mut [u8]) -> Self::Handle;
+}
+
+impl<'a, T: Pod> FieldMut<'a, true> for T {
+    type Handle = &'a mut T;
+
+    #[inline(always)]
+    unsafe fn from_slot(bytes: &'a mut [u8]) -> Self::Handle {
+        // SAFETY: The caller guarantees the slot's size and alignment. T is Pod.
+        unsafe { &mut *bytes.as_mut_ptr().cast::<T>() }
+    }
+}
+
+impl<'a, T: Pod> FieldMut<'a, false> for T {
+    type Handle = LayoutCopyMut<'a, T>;
+
+    #[inline(always)]
+    unsafe fn from_slot(bytes: &'a mut [u8]) -> Self::Handle {
+        // SAFETY: The caller guarantees the slot's size.
+        unsafe { LayoutCopyMut::__new_unchecked(bytes) }
+    }
+}
+
 /// Mutable slot for a boolean encoded as one byte.
 ///
 /// - `field: bool`
