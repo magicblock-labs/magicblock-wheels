@@ -15,7 +15,7 @@ use crate::DataLayoutError;
 pub enum ResizeRentPolicy<'a> {
     /// Check that the balance covers growth, returning [`DataLayoutError::MissingResizePayer`]
     /// on a shortfall. Keep released rent on shrink.
-    RequirePrefunded,
+    Prefunded,
 
     /// Leave rent checks, funding and refunds to the calling instruction.
     CallerManaged,

@@ -29,7 +29,7 @@ from solders.transaction_status import (
 
 
 class Policy(IntEnum):
-    REQUIRE_PREFUNDED = 0
+    PREFUNDED = 0
     CALLER_MANAGED = 1
     PAY_ONLY = 2
     REFUND_ONLY = 3
@@ -103,7 +103,7 @@ class ResizeRentTests(unittest.TestCase):
                 self.assertEqual(self.balances(), (self.minimum(34), payer - needed, vault))
 
     def test_prefunded_and_missing_payer(self):
-        for policy in (Policy.REQUIRE_PREFUNDED, Policy.REFUND_ONLY):
+        for policy in (Policy.PREFUNDED, Policy.REFUND_ONLY):
             with self.subTest(policy=policy):
                 self.set_state(EMPTY, self.minimum(34) - 1)
                 self.reject(policy, b"set", InstructionErrorCustom(0x444C000D))

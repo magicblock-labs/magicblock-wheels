@@ -323,7 +323,7 @@ impl<'a, Storage: ?Sized> MaxLenStorage<'a, Storage> {
             storage,
             max_data_len,
             resize_step,
-            rent_policy: ResizeRentPolicy::RequirePrefunded,
+            rent_policy: ResizeRentPolicy::Prefunded,
         }
     }
 

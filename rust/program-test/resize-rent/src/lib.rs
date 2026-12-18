@@ -46,7 +46,7 @@ pub fn process_instruction(
         return Err(ProgramError::InvalidInstructionData);
     };
     let policy = match policy {
-        0 => ResizeRentPolicy::RequirePrefunded,
+        0 => ResizeRentPolicy::Prefunded,
         1 => ResizeRentPolicy::CallerManaged,
         2 => ResizeRentPolicy::PayOnly(payer),
         3 => ResizeRentPolicy::RefundOnly(recipient),
