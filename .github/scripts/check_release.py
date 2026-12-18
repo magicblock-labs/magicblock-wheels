@@ -36,7 +36,8 @@ def check_manifests(ecosystem, version):
         metadata = subprocess.check_output(
             ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"]
         )
-        packages = json.loads(metadata)["packages"]
+        # Cargo reports `publish = false` as an empty list of allowed registries.
+        packages = [p for p in json.loads(metadata)["packages"] if p["publish"] != []]
         wheels = next(p for p in packages if p["name"] == "wheels")
         macros = next(dep for dep in wheels["dependencies"] if dep["name"] == "wheels-macros")
         if macros["req"] != f"={version}":
