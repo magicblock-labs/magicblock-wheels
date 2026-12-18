@@ -79,6 +79,7 @@ pub trait LayoutWriteGuard: DerefMut<Target = [u8]> {
         &mut self,
         new_len: usize,
         _policy: ResizeRentPolicy<'_>,
+        _sync_lamports_accounts: &[&AccountView],
     ) -> Result<(), ProgramError> {
         self.resize(new_len)
     }
@@ -188,13 +189,14 @@ impl DerefMut for AccountWriteGuard<'_> {
 
 impl LayoutWriteGuard for AccountWriteGuard<'_> {
     fn resize(&mut self, new_len: usize) -> Result<(), ProgramError> {
-        self.resize_with_rent(new_len, ResizeRentPolicy::CallerManaged)
+        self.resize_with_rent(new_len, ResizeRentPolicy::CallerManaged, &[])
     }
 
     fn resize_with_rent(
         &mut self,
         new_len: usize,
         policy: ResizeRentPolicy<'_>,
+        sync_lamports_accounts: &[&AccountView],
     ) -> Result<(), ProgramError> {
         if new_len == self.len() {
             return Ok(());
@@ -203,7 +205,7 @@ impl LayoutWriteGuard for AccountWriteGuard<'_> {
         // Both AccountView::resize and a System Program transfer require the
         // account data to be unborrowed. Reclaim it on every returning path.
         drop(self.borrowed.take());
-        let result = policy.resize(self.account, new_len);
+        let result = policy.resize(self.account, new_len, sync_lamports_accounts);
         self.borrowed = Some(
             self.account
                 .try_borrow_mut()
@@ -239,20 +241,21 @@ impl DerefMut for UncheckedAccountWriteGuard<'_> {
 
 impl LayoutWriteGuard for UncheckedAccountWriteGuard<'_> {
     fn resize(&mut self, new_len: usize) -> Result<(), ProgramError> {
-        self.resize_with_rent(new_len, ResizeRentPolicy::CallerManaged)
+        self.resize_with_rent(new_len, ResizeRentPolicy::CallerManaged, &[])
     }
 
     fn resize_with_rent(
         &mut self,
         new_len: usize,
         policy: ResizeRentPolicy<'_>,
+        sync_lamports_accounts: &[&AccountView],
     ) -> Result<(), ProgramError> {
         if new_len == self.len() {
             return Ok(());
         }
 
         self.borrowed = None;
-        let result = policy.resize(self.account, new_len);
+        let result = policy.resize(self.account, new_len, sync_lamports_accounts);
         // SAFETY: the guard's constructor requires exclusive account-data
         // access for its complete lifetime, including after a resize.
         self.borrowed = Some(unsafe { self.account.borrow_unchecked_mut() });
@@ -274,6 +277,7 @@ pub struct MaxLenStorage<'a, Storage: ?Sized> {
     max_data_len: usize,
     resize_step: usize,
     rent_policy: ResizeRentPolicy<'a>,
+    sync_lamports_accounts: &'a [&'a AccountView],
 }
 
 impl<'a> MaxLenStorage<'a, AccountView> {
@@ -303,7 +307,48 @@ impl<'a> MaxLenStorage<'a, AccountView> {
             max_data_len,
             resize_step,
             rent_policy,
+            sync_lamports_accounts: &[],
         }
+    }
+
+    /// Supplies accounts whose lamports were changed directly earlier in this
+    /// instruction and must be synchronized by the next System Program funding
+    /// CPI.
+    ///
+    /// Most instructions should leave this list empty. Use it for the uncommon
+    /// case where one account is shrunk and another is then grown in the same
+    /// instruction. Supply every directly changed account that is not already
+    /// included as the payer, resized account, or refund recipient. The listed
+    /// accounts are passed read-only to the funding CPI so Solana can
+    /// synchronize their earlier balance changes; they do not take part in the
+    /// transfer. The list is only used if growth needs a System Program
+    /// transfer.
+    ///
+    /// For example, shrinking `old_state` directly refunds `vault`. When
+    /// `new_state` then needs rent from `payer`, include `old_state` here. The
+    /// refund vault is included automatically by `ResizeRentPolicy::Payer`.
+    ///
+    /// ```
+    /// # use pinocchio::AccountView;
+    /// # use wheels::layout::{MaxLenStorage, ResizeRentPolicy};
+    /// # fn example(old_state: &AccountView, new_state: &AccountView,
+    /// #             payer: &AccountView, vault: &AccountView) {
+    /// // Earlier in this instruction, old_state was shrunk and its released
+    /// // lamports were refunded directly to vault.
+    /// let sync_lamports_accounts = [old_state];
+    /// let storage = MaxLenStorage::for_account(
+    ///     new_state,
+    ///     4096,
+    ///     128,
+    ///     ResizeRentPolicy::Payer { payer, refund_to: Some(vault) },
+    /// )
+    /// .with_sync_lamports_accounts(&sync_lamports_accounts);
+    /// # let _ = storage;
+    /// # }
+    /// ```
+    pub const fn with_sync_lamports_accounts(mut self, accounts: &'a [&'a AccountView]) -> Self {
+        self.sync_lamports_accounts = accounts;
+        self
     }
 }
 
@@ -324,6 +369,7 @@ impl<'a, Storage: ?Sized> MaxLenStorage<'a, Storage> {
             max_data_len,
             resize_step,
             rent_policy: ResizeRentPolicy::Prefunded,
+            sync_lamports_accounts: &[],
         }
     }
 
@@ -376,6 +422,7 @@ where
             max_data_len: self.max_data_len,
             resize_step: self.resize_step,
             rent_policy: self.rent_policy,
+            sync_lamports_accounts: self.sync_lamports_accounts,
         })
     }
 
@@ -410,6 +457,7 @@ where
             max_data_len: self.max_data_len,
             resize_step: self.resize_step,
             rent_policy: self.rent_policy,
+            sync_lamports_accounts: self.sync_lamports_accounts,
         }
     }
 }
@@ -420,6 +468,7 @@ pub struct MaxLenWriteGuard<'a, G> {
     max_data_len: usize,
     resize_step: usize,
     rent_policy: ResizeRentPolicy<'a>,
+    sync_lamports_accounts: &'a [&'a AccountView],
 }
 
 impl<G: LayoutWriteGuard> Deref for MaxLenWriteGuard<'_, G> {
@@ -441,7 +490,8 @@ impl<G: LayoutWriteGuard> LayoutWriteGuard for MaxLenWriteGuard<'_, G> {
         if new_len > self.len() && new_len > self.max_data_len {
             return Err(DataLayoutError::LengthExceedsCapacity.into());
         }
-        self.borrowed.resize_with_rent(new_len, self.rent_policy)
+        self.borrowed
+            .resize_with_rent(new_len, self.rent_policy, self.sync_lamports_accounts)
     }
 
     fn preferred_growth_len(&self, requested_len: usize) -> usize {

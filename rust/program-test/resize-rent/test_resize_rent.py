@@ -52,6 +52,11 @@ class ResizeRentTests(unittest.TestCase):
         for address in (self.fee_payer.pubkey(), self.payer.pubkey(), self.vault):
             self.vm.set_account(address, Account(1_000_000_000, b"", SYSTEM_PROGRAM))
         self.minimum = self.vm.minimum_balance_for_rent_exemption
+        self.other_state = Pubkey.new_unique()
+        self.vm.set_account(
+            self.other_state,
+            Account(self.minimum(len(EMPTY)), EMPTY, self.program),
+        )
 
     def set_state(self, data, lamports):
         self.vm.set_account(self.state.pubkey(), Account(lamports, data, self.program))
@@ -67,6 +72,7 @@ class ResizeRentTests(unittest.TestCase):
         self.vm.expire_blockhash()
         accounts = [
             AccountMeta(self.state.pubkey(), True, True),
+            AccountMeta(self.other_state, False, True),
             AccountMeta(self.payer.pubkey(), payer_signs, True),
             AccountMeta(self.vault, False, writable_vault),
             AccountMeta(SYSTEM_PROGRAM, False, False),
@@ -156,6 +162,23 @@ class ResizeRentTests(unittest.TestCase):
                 to_vault = released if policy == Policy.REFUND_VAULT else 0
                 self.assertEqual(self.state_account().data, FULL)
                 self.assertEqual(self.balances(), (state, payer - to_vault, vault + to_vault))
+
+    def test_refund_one_account_then_grow_another(self):
+        full_rent = self.minimum(len(FULL))
+        released = full_rent - self.minimum(len(EMPTY))
+        self.set_state(FULL, full_rent)
+        payer = self.vm.get_balance(self.payer.pubkey())
+        vault = self.vm.get_balance(self.vault)
+
+        self.succeed(Policy.REFUND_VAULT, b"clear-and-grow-other")
+
+        self.assertEqual(self.state_account().data, EMPTY)
+        self.assertEqual(self.state_account().lamports, self.minimum(len(EMPTY)))
+        other_state = self.vm.get_account(self.other_state)
+        self.assertEqual(other_state.data, FULL)
+        self.assertEqual(other_state.lamports, full_rent)
+        self.assertEqual(self.vm.get_balance(self.payer.pubkey()), payer - released)
+        self.assertEqual(self.vm.get_balance(self.vault), vault + released)
 
     def test_refund_is_capped_by_balance_above_the_new_minimum(self):
         self.set_state(FULL, self.minimum(2) + 17)

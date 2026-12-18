@@ -1,5 +1,6 @@
+use alloc::vec::Vec;
 use pinocchio::{
-    cpi::invoke,
+    cpi::invoke_with_slice,
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
     sysvars::{rent::Rent, Sysvar},
@@ -23,8 +24,8 @@ use crate::DataLayoutError;
 /// The `pinocchio_system::instructions::Transfer` helper constructs a call
 /// with only its `from` and `to` accounts. The System Program transfer itself
 /// accepts additional accounts and uses only the first two for the transfer.
-/// Wheels constructs that instruction with `InstructionView` and `invoke`
-/// to pass the extra recipient:
+/// Wheels constructs that instruction with `InstructionView` and
+/// `invoke_with_slice` to pass the extra recipient:
 ///
 /// ```text
 /// // Shrinking directly refunds the vault.
@@ -47,11 +48,17 @@ use crate::DataLayoutError;
 ///     accounts: &accounts,
 ///     data: &transfer_data,
 /// };
-/// invoke(&instruction, &[payer, state, vault])?;
+/// invoke_with_slice(&instruction, &[payer, state, vault])?;
 /// ```
 ///
 /// The System Program uses the first two accounts as the transfer source and
 /// destination. The third account is included in the CPI for synchronization.
+///
+/// If an instruction shrinks one account and then grows a different one,
+/// include the first account in the second account's
+/// [`MaxLenStorage::with_sync_lamports_accounts`](super::MaxLenStorage::with_sync_lamports_accounts)
+/// list. The refund recipient is added automatically. This lets the CPI
+/// synchronize both sides of the earlier direct balance update.
 #[derive(Clone, Copy, Debug)]
 pub enum ResizeRentPolicy<'a> {
     /// Check that the balance covers growth, returning [`DataLayoutError::MissingResizePayer`]
@@ -82,7 +89,12 @@ pub enum ResizeRentPolicy<'a> {
 
 impl ResizeRentPolicy<'_> {
     /// Called with the layout's exclusive data borrow released.
-    pub(super) fn resize(self, account: &AccountView, new_len: usize) -> ProgramResult {
+    pub(super) fn resize(
+        self,
+        account: &AccountView,
+        new_len: usize,
+        sync_lamports_accounts: &[&AccountView],
+    ) -> ProgramResult {
         let old_len = account.data_len();
         if matches!(self, Self::CallerManaged) {
             return account.resize(new_len);
@@ -101,7 +113,14 @@ impl ResizeRentPolicy<'_> {
                 Self::Payer { payer, refund_to } => (payer, refund_to),
                 _ => return Err(DataLayoutError::MissingResizePayer.into()),
             };
-            return grow_with_payer(account, new_len, payer, shortfall, refund_to);
+            return grow_with_payer(
+                account,
+                new_len,
+                payer,
+                shortfall,
+                refund_to,
+                sync_lamports_accounts,
+            );
         }
 
         let recipient = match self {
@@ -139,6 +158,7 @@ fn grow_with_payer(
     payer: &AccountView,
     shortfall: u64,
     refund_to: Option<&AccountView>,
+    sync_lamports_accounts: &[&AccountView],
 ) -> ProgramResult {
     if !payer.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
@@ -157,43 +177,72 @@ fn grow_with_payer(
     }
 
     let old_len = account.data_len();
-    account.resize(new_len)?;
-    let transfer = Transfer {
-        from: payer,
-        to: account,
-        lamports: shortfall,
-    };
-    let result = match refund_to {
-        Some(vault)
-            if vault.address() != payer.address() && vault.address() != account.address() =>
-        {
-            // See [ResizeRentPolicy] for why the refund recipient is included.
-            // pinocchio_system::Transfer builds a CPI with exactly two accounts.
-            // Solana syncs caller-side lamport changes only for accounts passed
-            // to a CPI. Include this extra read-only account so the runtime sees
-            // the vault credit from an earlier shrink before checking lamport
-            // balance conservation for this System Program call.
-            //
-            // The System Program transfer reads accounts 0 and 1 as from and
-            // to. The third account does not take part in the transfer.
-            let accounts = [
-                InstructionAccount::writable_signer(payer.address()),
-                InstructionAccount::writable(account.address()),
-                InstructionAccount::readonly(vault.address()),
-            ];
-            let mut data = [0; 12];
-            // This is the same 12-byte instruction data as pinocchio_system's
-            // Transfer helper: the Transfer discriminator followed by lamports.
-            data[..4].copy_from_slice(&2u32.to_le_bytes());
-            data[4..].copy_from_slice(&shortfall.to_le_bytes());
-            let instruction = InstructionView {
-                program_id: &pinocchio_system::ID,
-                accounts: &accounts,
-                data: &data,
-            };
-            invoke(&instruction, &[payer, account, vault])
+    let has_refund_account = refund_to.is_some_and(|vault| {
+        vault.address() != payer.address() && vault.address() != account.address()
+    });
+    let result = if has_refund_account || !sync_lamports_accounts.is_empty() {
+        // See [ResizeRentPolicy] and [MaxLenStorage::with_sync_lamports_accounts]
+        // for why these extra accounts are needed.
+        //
+        // pinocchio_system::Transfer only builds a CPI with its `from` and
+        // `to` accounts. Build the same System Program transfer manually so
+        // the CPI can also synchronize lamport changes made directly earlier
+        // in this instruction.
+        let extra_accounts = usize::from(has_refund_account)
+            .checked_add(sync_lamports_accounts.len())
+            .ok_or(ProgramError::InvalidArgument)?;
+        let capacity = 2usize
+            .checked_add(extra_accounts)
+            .ok_or(ProgramError::InvalidArgument)?;
+        let mut instruction_accounts = Vec::new();
+        instruction_accounts
+            .try_reserve_exact(capacity)
+            .map_err(|_| ProgramError::InvalidArgument)?;
+        let mut account_views = Vec::new();
+        account_views
+            .try_reserve_exact(capacity)
+            .map_err(|_| ProgramError::InvalidArgument)?;
+
+        instruction_accounts.push(InstructionAccount::writable_signer(payer.address()));
+        instruction_accounts.push(InstructionAccount::writable(account.address()));
+        account_views.push(payer);
+        account_views.push(account);
+
+        if has_refund_account {
+            let vault = refund_to.expect("checked above");
+            instruction_accounts.push(InstructionAccount::readonly(vault.address()));
+            account_views.push(vault);
         }
-        _ => transfer.invoke(),
+
+        for changed_account in sync_lamports_accounts {
+            if account_views
+                .iter()
+                .any(|included| included.address() == changed_account.address())
+            {
+                continue;
+            }
+            instruction_accounts.push(InstructionAccount::readonly(changed_account.address()));
+            account_views.push(changed_account);
+        }
+
+        let mut data = [0; 12];
+        data[..4].copy_from_slice(&2u32.to_le_bytes());
+        data[4..].copy_from_slice(&shortfall.to_le_bytes());
+        let instruction = InstructionView {
+            program_id: &pinocchio_system::ID,
+            accounts: &instruction_accounts,
+            data: &data,
+        };
+        account.resize(new_len)?;
+        invoke_with_slice(&instruction, &account_views)
+    } else {
+        account.resize(new_len)?;
+        Transfer {
+            from: payer,
+            to: account,
+            lamports: shortfall,
+        }
+        .invoke()
     };
     if let Err(error) = result {
         // Only the newly appended bytes are discarded. The old length was valid.

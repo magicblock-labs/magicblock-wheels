@@ -11,7 +11,7 @@ use wheels::{
 };
 
 #[cfg(target_os = "solana")]
-pinocchio::entrypoint!(process_instruction, 4);
+pinocchio::entrypoint!(process_instruction, 5);
 
 #[fixed_offset_layout(buffer_offset = any)]
 struct OptionalKey {
@@ -32,7 +32,7 @@ pub fn process_instruction(
     accounts: &[AccountView],
     data: &[u8],
 ) -> ProgramResult {
-    let [state, payer, recipient, _system_program] = accounts else {
+    let [state, sync_state, payer, recipient, _system_program] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     // The test state signer authorizes the mutation and refund destination.
@@ -74,6 +74,16 @@ pub fn process_instruction(
             let mut view = OptionalKey::decode_mut(&storage)?;
             view.key_mut().set(None)?;
             view.key_mut().set(Some(Address::new_from_array([4; 32])))
+        }
+        b"clear-and-grow-other" => {
+            OptionalKey::decode_mut(&storage)?.key_mut().set(None)?;
+            let sync_lamports_accounts = [state];
+            let other_storage = MaxLenStorage::for_account(sync_state, 16_384, 8, policy)
+                .with_sync_lamports_accounts(&sync_lamports_accounts);
+            OptionalKey::decode_mut(&other_storage)?
+                .key_mut()
+                .set(Some(Address::new_from_array([4; 32])))?;
+            Ok(())
         }
         b"push" => {
             let capped = MaxLenStorage::for_storage(&storage, 8, 0);
