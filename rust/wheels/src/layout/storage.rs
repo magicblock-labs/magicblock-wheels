@@ -1,7 +1,8 @@
 use core::ops::{Deref, DerefMut};
 
-use pinocchio::error::ProgramError;
+use pinocchio::{error::ProgramError, AccountView};
 
+use super::ResizeRentPolicy;
 use crate::DataLayoutError;
 
 /// Byte storage that can back a generated layout view.
@@ -69,6 +70,18 @@ pub trait LayoutWriteGuard: DerefMut<Target = [u8]> {
     /// layout can keep using its aligned fields. On error the original bytes
     /// and length must remain accessible through this guard.
     fn resize(&mut self, new_len: usize) -> Result<(), ProgramError>;
+
+    /// Applies the account wrapper's rent policy at the physical resize.
+    /// In-memory storage has no lamport balance. Nested capped storage uses
+    /// the policy selected by the wrapper directly around the account.
+    #[doc(hidden)]
+    fn resize_with_rent(
+        &mut self,
+        new_len: usize,
+        _policy: ResizeRentPolicy<'_>,
+    ) -> Result<(), ProgramError> {
+        self.resize(new_len)
+    }
 
     /// Returns the preferred total length in bytes, taking growth steps and
     /// caps into account. A cap may produce a length below `requested_len`.
@@ -175,15 +188,22 @@ impl DerefMut for AccountWriteGuard<'_> {
 
 impl LayoutWriteGuard for AccountWriteGuard<'_> {
     fn resize(&mut self, new_len: usize) -> Result<(), ProgramError> {
+        self.resize_with_rent(new_len, ResizeRentPolicy::CallerManaged)
+    }
+
+    fn resize_with_rent(
+        &mut self,
+        new_len: usize,
+        policy: ResizeRentPolicy<'_>,
+    ) -> Result<(), ProgramError> {
         if new_len == self.len() {
             return Ok(());
         }
 
-        // AccountView requires an unborrowed account to resize. Its synchronous
-        // resize runs no user code, so we can immediately reclaim our exclusive
-        // borrow at the current length, even when the runtime rejected growth.
+        // Both AccountView::resize and a System Program transfer require the
+        // account data to be unborrowed. Reclaim it on every returning path.
         drop(self.borrowed.take());
-        let result = self.account.resize(new_len);
+        let result = policy.resize(self.account, new_len);
         self.borrowed = Some(
             self.account
                 .try_borrow_mut()
@@ -219,12 +239,20 @@ impl DerefMut for UncheckedAccountWriteGuard<'_> {
 
 impl LayoutWriteGuard for UncheckedAccountWriteGuard<'_> {
     fn resize(&mut self, new_len: usize) -> Result<(), ProgramError> {
+        self.resize_with_rent(new_len, ResizeRentPolicy::CallerManaged)
+    }
+
+    fn resize_with_rent(
+        &mut self,
+        new_len: usize,
+        policy: ResizeRentPolicy<'_>,
+    ) -> Result<(), ProgramError> {
         if new_len == self.len() {
             return Ok(());
         }
 
         self.borrowed = None;
-        let result = self.account.resize(new_len);
+        let result = policy.resize(self.account, new_len);
         // SAFETY: the guard's constructor requires exclusive account-data
         // access for its complete lifetime, including after a resize.
         self.borrowed = Some(unsafe { self.account.borrow_unchecked_mut() });
@@ -245,18 +273,57 @@ pub struct MaxLenStorage<'a, Storage: ?Sized> {
     storage: &'a Storage,
     max_data_len: usize,
     resize_step: usize,
+    rent_policy: ResizeRentPolicy<'a>,
+}
+
+impl<'a> MaxLenStorage<'a, AccountView> {
+    /// Caps the total account allocation and configures rent for each resize.
+    ///
+    /// `resize_step` is the preferred growth increment in bytes. Supply the
+    /// System Program in the instruction's accounts when a payer may be used.
+    ///
+    /// ```
+    /// # use pinocchio::AccountView;
+    /// use wheels::layout::{MaxLenStorage, ResizeRentPolicy};
+    /// # fn example(state: &AccountView, wallet: &AccountView, vault: &AccountView) {
+    /// let storage = MaxLenStorage::for_account(
+    ///     state, 4096, 128,
+    ///     ResizeRentPolicy::Payer { payer: wallet, refund_to: Some(vault) },
+    /// );
+    /// # }
+    /// ```
+    pub const fn for_account(
+        account: &'a AccountView,
+        max_data_len: usize,
+        resize_step: usize,
+        rent_policy: ResizeRentPolicy<'a>,
+    ) -> Self {
+        Self {
+            storage: account,
+            max_data_len,
+            resize_step,
+            rent_policy,
+        }
+    }
 }
 
 impl<'a, Storage: ?Sized> MaxLenStorage<'a, Storage> {
-    /// Creates a wrapper around `storage`.
+    /// Caps custom storage or adds a cap to an already wrapped account.
     ///
     /// `max_data_len` caps the total buffer length in bytes. On growth,
     /// `resize_step` requests that many bytes beyond the current length.
-    pub const fn new(storage: &'a Storage, max_data_len: usize, resize_step: usize) -> Self {
+    /// With a bare account, growth requires prefunding. To select another
+    /// policy, use [`MaxLenStorage::for_account`].
+    pub const fn for_storage(
+        storage: &'a Storage,
+        max_data_len: usize,
+        resize_step: usize,
+    ) -> Self {
         Self {
             storage,
             max_data_len,
             resize_step,
+            rent_policy: ResizeRentPolicy::RequirePrefunded,
         }
     }
 
@@ -299,7 +366,7 @@ where
     Storage: LayoutStorageMut + ?Sized,
 {
     type RefMut<'a>
-        = MaxLenWriteGuard<Storage::RefMut<'a>>
+        = MaxLenWriteGuard<'a, Storage::RefMut<'a>>
     where
         Self: 'a;
 
@@ -308,6 +375,7 @@ where
             borrowed: self.storage.borrow_data_mut()?,
             max_data_len: self.max_data_len,
             resize_step: self.resize_step,
+            rent_policy: self.rent_policy,
         })
     }
 
@@ -330,7 +398,7 @@ where
     Storage: LayoutStorageMutUnchecked + ?Sized,
 {
     type UncheckedRefMut<'a>
-        = MaxLenWriteGuard<Storage::UncheckedRefMut<'a>>
+        = MaxLenWriteGuard<'a, Storage::UncheckedRefMut<'a>>
     where
         Self: 'a;
 
@@ -341,18 +409,20 @@ where
             borrowed: unsafe { self.storage.borrow_data_mut_unchecked() },
             max_data_len: self.max_data_len,
             resize_step: self.resize_step,
+            rent_policy: self.rent_policy,
         }
     }
 }
 
 /// Exclusive byte access with the growth policy of [`MaxLenStorage`].
-pub struct MaxLenWriteGuard<G> {
+pub struct MaxLenWriteGuard<'a, G> {
     borrowed: G,
     max_data_len: usize,
     resize_step: usize,
+    rent_policy: ResizeRentPolicy<'a>,
 }
 
-impl<G: LayoutWriteGuard> Deref for MaxLenWriteGuard<G> {
+impl<G: LayoutWriteGuard> Deref for MaxLenWriteGuard<'_, G> {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
@@ -360,18 +430,18 @@ impl<G: LayoutWriteGuard> Deref for MaxLenWriteGuard<G> {
     }
 }
 
-impl<G: LayoutWriteGuard> DerefMut for MaxLenWriteGuard<G> {
+impl<G: LayoutWriteGuard> DerefMut for MaxLenWriteGuard<'_, G> {
     fn deref_mut(&mut self) -> &mut [u8] {
         &mut self.borrowed
     }
 }
 
-impl<G: LayoutWriteGuard> LayoutWriteGuard for MaxLenWriteGuard<G> {
+impl<G: LayoutWriteGuard> LayoutWriteGuard for MaxLenWriteGuard<'_, G> {
     fn resize(&mut self, new_len: usize) -> Result<(), ProgramError> {
         if new_len > self.len() && new_len > self.max_data_len {
             return Err(DataLayoutError::LengthExceedsCapacity.into());
         }
-        self.borrowed.resize(new_len)
+        self.borrowed.resize_with_rent(new_len, self.rent_policy)
     }
 
     fn preferred_growth_len(&self, requested_len: usize) -> usize {

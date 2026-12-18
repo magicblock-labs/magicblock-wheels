@@ -14,6 +14,7 @@ pub enum DataLayoutError {
     InvalidImplicitOptionEncoding = DataLayoutError::MIN + 10,
     MissingCapacityHeader = DataLayoutError::MIN + 11,
     InvalidEnumTag = DataLayoutError::MIN + 12,
+    MissingResizePayer = DataLayoutError::MIN + 13,
 }
 
 impl DataLayoutError {
@@ -62,6 +63,7 @@ impl core::convert::TryFrom<u32> for DataLayoutError {
             }
             x if x == Self::MissingCapacityHeader as u32 => Ok(Self::MissingCapacityHeader),
             x if x == Self::InvalidEnumTag as u32 => Ok(Self::InvalidEnumTag),
+            x if x == Self::MissingResizePayer as u32 => Ok(Self::MissingResizePayer),
             _ => Err(()),
         }
     }
@@ -96,6 +98,7 @@ impl pinocchio::error::ToStr for DataLayoutError {
             Self::TruncatedVectorPayload => "Truncated vector payload",
             Self::InvalidImplicitOptionEncoding => "Invalid implicit option encoding",
             Self::MissingCapacityHeader => "Missing capacity header",
+            Self::MissingResizePayer => "Account growth requires a rent payer",
         }
     }
 }

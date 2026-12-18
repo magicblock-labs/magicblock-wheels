@@ -1,5 +1,6 @@
 [workspace]
-members = ["rust/wheels", "rust/wheels-macros"]
+members = ["rust/wheels", "rust/wheels-macros", "rust/program-test/resize-rent"]
+default-members = ["rust/wheels", "rust/wheels-macros"]
 resolver = "2"
 
 [workspace.package]

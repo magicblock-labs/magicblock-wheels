@@ -142,7 +142,7 @@ fn extendable_vectors_push_and_borrow_unaligned_solana_integers() {
 #[test]
 fn max_len_storage_shrinks_exactly_and_grows_in_steps() {
     let storage = TestStorage::new(vec![0; 9]);
-    let max_len_storage = MaxLenStorage::new(&storage, 16, 4);
+    let max_len_storage = MaxLenStorage::for_storage(&storage, 16, 4);
 
     max_len_storage.resize(3).unwrap();
 
@@ -621,7 +621,7 @@ fn flexible_pubkey_round_trips_after_set_and_clear() {
     assert_eq!(FlexiblePubkeyArgs::MAX_DATA_LEN, 34);
 
     let storage = TestStorage::new(vec![7, 0]);
-    let capped = MaxLenStorage::new(&storage, 64, 64);
+    let capped = MaxLenStorage::for_storage(&storage, 64, 64);
     let mut view = FlexiblePubkeyArgs::decode_mut(&capped).unwrap();
     for key in [Some(Pubkey::from([4; 32])), None] {
         let mut slot = view.key_mut();
@@ -749,7 +749,7 @@ fn byte_payload_extends_by_slices_up_to_the_length_header_limit() {
 #[test]
 fn max_len_storage_grows_extendable_vec_in_steps_up_to_its_limit() {
     let storage = TestStorage::new(vec![7, 0, 0]);
-    let max_len_storage = MaxLenStorage::new(&storage, 10, 4);
+    let max_len_storage = MaxLenStorage::for_storage(&storage, 10, 4);
     let mut view = BytePayload::decode_mut(&max_len_storage).unwrap();
     let mut payload = view.payload_mut();
 
@@ -789,7 +789,7 @@ fn max_len_storage_grows_extendable_vec_in_steps_up_to_its_limit() {
     .encode()
     .unwrap();
     let storage = TestStorage::new(empty);
-    let capped = MaxLenStorage::new(&storage, 512, 256);
+    let capped = MaxLenStorage::for_storage(&storage, 512, 256);
     BytePayload::decode_mut(&capped)
         .unwrap()
         .payload_mut()
@@ -823,8 +823,8 @@ fn cap_only_wrapper_preserves_inner_growth_step_and_following_record() {
     // One wrapper is enough to set both the cap and the growth step.
     // An outer cap-only wrapper should preserve the inner eight-byte step.
     let cap = initial_len + 16;
-    let inner = MaxLenStorage::new(&storage, cap, 8);
-    let outer = MaxLenStorage::new(&inner, cap, 0);
+    let inner = MaxLenStorage::for_storage(&storage, cap, 8);
+    let outer = MaxLenStorage::for_storage(&inner, cap, 0);
     assert_eq!(
         BytePayload::decode_mut(&outer).unwrap_err(),
         ProgramError::from(DataLayoutError::InvalidDataLength)
@@ -989,7 +989,7 @@ fn flexible_nested_option_preserves_the_old_child_and_allows_a_shorter_retry() {
     .encode()
     .unwrap();
     let storage = TestStorage::new(original.clone());
-    let capped = MaxLenStorage::new(&storage, original.len(), 0);
+    let capped = MaxLenStorage::for_storage(&storage, original.len(), 0);
     let mut view = Parent::decode_mut(&capped).unwrap();
     for replacement in [
         // The shorter child exceeds its bounded field's capacity.
@@ -1381,7 +1381,7 @@ fn fixed_offset_layout_mutates_trailing_extendable_vec_storage() {
     .unwrap();
     let storage = TestStorage::new([empty.as_slice(), &next_record].concat());
     // The growth allowance fits the two appended u16s.
-    let capped = MaxLenStorage::new(&storage, 15 + next_record.len(), 7);
+    let capped = MaxLenStorage::for_storage(&storage, 15 + next_record.len(), 7);
     let mut view = FixedTrailingVecArgs::decode_prefix_mut(&capped).unwrap();
     let mut tail = view.tail_mut();
     assert_eq!((tail.len(), tail.capacity()), (0, 0));
@@ -1423,8 +1423,8 @@ fn fixed_offset_layout_mutates_trailing_extendable_vec_storage() {
 fn nested_storage_caps_limit_growth_to_whole_elements() {
     for (inner_cap, inner_step, outer_cap, outer_step) in [(64, 16, 15, 0), (15, 0, 64, 16)] {
         let storage = TestStorage::new(vec![0; FixedTrailingVecArgs::MIN_DATA_LEN]);
-        let inner = MaxLenStorage::new(&storage, inner_cap, inner_step);
-        let outer = MaxLenStorage::new(&inner, outer_cap, outer_step);
+        let inner = MaxLenStorage::for_storage(&storage, inner_cap, inner_step);
+        let outer = MaxLenStorage::for_storage(&inner, outer_cap, outer_step);
         let mut view = FixedTrailingVecArgs::decode_mut(&outer).unwrap();
         let mut tail = view.tail_mut();
 
