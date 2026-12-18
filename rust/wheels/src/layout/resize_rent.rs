@@ -16,12 +16,16 @@ pub enum ResizeRentPolicy<'a> {
     /// Check that the balance covers growth, returning [`DataLayoutError::MissingResizePayer`]
     /// on a shortfall. Keep released rent on shrink.
     RequirePrefunded,
+
     /// Leave rent checks, funding and refunds to the calling instruction.
     CallerManaged,
+
     /// Transfer any growth shortfall from this wallet. Keep released rent.
     PayOnly(&'a AccountView),
+
     /// Require prefunding for growth. Send released rent to this recipient.
     RefundOnly(&'a AccountView),
+
     /// Fund growth and refund shrinkage.
     Payer {
         /// Wallet that covers the shortfall for the final allocation.
