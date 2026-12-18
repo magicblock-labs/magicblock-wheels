@@ -3,6 +3,6 @@ members = ["rust/wheels", "rust/wheels-macros", "rust/program-test/resize-rent"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 license = "MIT"
 repository = "https://github.com/magicblock-labs/magicblock-wheels"

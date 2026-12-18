@@ -12,7 +12,7 @@ pinocchio = { version = "0.10.2", features = ["cpi"] }
 pinocchio-log = "0.5.1"
 pinocchio-system = "0.5"
 solana-address = { version = "2", default-features = false, features = ["bytemuck"] }
-wheels-macros = { path = "../wheels-macros", version = "=0.1.0-alpha.3" }
+wheels-macros = { path = "../wheels-macros", version = "=0.1.0-alpha.4" }
 
 [dev-dependencies]
 solana-zero-copy = { version = "1.3", features = ["bytemuck"] }
