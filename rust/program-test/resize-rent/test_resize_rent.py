@@ -2,12 +2,9 @@
 # requires-python = ">=3.10"
 # dependencies = ["solders==0.29.0"]
 # ///
-"""Run these commands from the workspace root.
+"""LiteSVM cases for the resize rent program, run by cargo test."""
 
-cargo build-sbf --manifest-path rust/program-test/resize-rent/Cargo.toml -- --locked
-uv run rust/program-test/resize-rent/test_resize_rent.py
-"""
-
+import os
 import unittest
 from enum import IntEnum
 from pathlib import Path
@@ -39,7 +36,10 @@ class Policy(IntEnum):
 
 EMPTY = bytes([7, 0])
 FULL = bytes([7, 1] + [4] * 32)
-PROGRAM_FILE = Path(__file__).resolve().parents[3] / "target/deploy/resize_rent_test.so"
+DEPLOY_DIR = Path(
+    os.environ.get("SBF_OUT_PATH", Path(__file__).resolve().parents[3] / "target/deploy")
+)
+PROGRAM_FILE = DEPLOY_DIR / "resize_rent_test.so"
 
 
 class ResizeRentTests(unittest.TestCase):
