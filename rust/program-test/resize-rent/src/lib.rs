@@ -70,6 +70,11 @@ pub fn process_instruction(
             assert!(OptionalKey::decode(&state.try_borrow()?)?.key().is_none());
             Ok(())
         }
+        b"clear-and-set" => {
+            let mut view = OptionalKey::decode_mut(&storage)?;
+            view.key_mut().set(None)?;
+            view.key_mut().set(Some(Address::new_from_array([4; 32])))
+        }
         b"push" => {
             let capped = MaxLenStorage::for_storage(&storage, 8, 0);
             let mut view = Payload::decode_mut(&capped)?;

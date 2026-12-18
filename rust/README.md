@@ -9,7 +9,7 @@ Rust workspace members live here.
 ## Running the tests
 
 Run `cargo test --locked` from the repository root. It runs the Rust tests and
-doctests, builds the resize rent program for Solana, and runs its eight LiteSVM
+doctests, builds the resize rent program for Solana, and runs its nine LiteSVM
 cases against that build. To run just the LiteSVM suite, use
 `cargo test --locked -p resize-rent-test`.
 
@@ -21,4 +21,4 @@ covers installation on each platform.
 
 The first run downloads Solana's platform tools and the script's pinned
 `solders` dependency. Later runs reuse the tools and compiled program and
-execute all eight cases again.
+execute all nine cases again.

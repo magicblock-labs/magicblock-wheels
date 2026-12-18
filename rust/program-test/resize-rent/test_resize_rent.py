@@ -98,7 +98,7 @@ class ResizeRentTests(unittest.TestCase):
                 self.set_state(EMPTY, self.minimum(2) + 500)
                 state, payer, vault = self.balances()
                 needed = self.minimum(34) - state
-                self.succeed(policy, b"set")
+                self.succeed(policy, b"set", writable_vault=False)
                 self.assertEqual(self.state_account().data, FULL)
                 self.assertEqual(self.balances(), (self.minimum(34), payer - needed, vault))
 
@@ -144,6 +144,18 @@ class ResizeRentTests(unittest.TestCase):
                 else:
                     expected = state, payer, vault
                 self.assertEqual(self.balances(), expected)
+
+    def test_clear_then_set_in_one_instruction(self):
+        full_rent = self.minimum(len(FULL))
+        released = full_rent - self.minimum(len(EMPTY))
+        for policy in (Policy.REFUND_PAYER, Policy.REFUND_VAULT):
+            with self.subTest(policy=policy.name):
+                self.set_state(FULL, full_rent)
+                state, payer, vault = self.balances()
+                self.succeed(policy, b"clear-and-set")
+                to_vault = released if policy == Policy.REFUND_VAULT else 0
+                self.assertEqual(self.state_account().data, FULL)
+                self.assertEqual(self.balances(), (state, payer - to_vault, vault + to_vault))
 
     def test_refund_is_capped_by_balance_above_the_new_minimum(self):
         self.set_state(FULL, self.minimum(2) + 17)

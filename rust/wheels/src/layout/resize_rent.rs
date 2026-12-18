@@ -1,5 +1,7 @@
 use pinocchio::{
+    cpi::invoke,
     error::ProgramError,
+    instruction::{InstructionAccount, InstructionView},
     sysvars::{rent::Rent, Sysvar},
     AccountView, ProgramResult,
 };
@@ -31,6 +33,7 @@ pub enum ResizeRentPolicy<'a> {
         /// Wallet that covers the shortfall for the final allocation.
         payer: &'a AccountView,
         /// Defaults to the payer. Use [`Self::PayOnly`] to disable refunds.
+        /// Funded growth includes a separate recipient as a read-only CPI account.
         refund_to: Option<&'a AccountView>,
     },
 }
@@ -51,11 +54,12 @@ impl ResizeRentPolicy<'_> {
             if shortfall == 0 {
                 return account.resize(new_len);
             }
-            let payer = match self {
-                Self::PayOnly(payer) | Self::Payer { payer, .. } => payer,
+            let (payer, refund_to) = match self {
+                Self::PayOnly(payer) => (payer, None),
+                Self::Payer { payer, refund_to } => (payer, refund_to),
                 _ => return Err(DataLayoutError::MissingResizePayer.into()),
             };
-            return grow_with_payer(account, new_len, payer, shortfall);
+            return grow_with_payer(account, new_len, payer, shortfall, refund_to);
         }
 
         let recipient = match self {
@@ -92,6 +96,7 @@ fn grow_with_payer(
     new_len: usize,
     payer: &AccountView,
     shortfall: u64,
+    refund_to: Option<&AccountView>,
 ) -> ProgramResult {
     if !payer.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
@@ -116,7 +121,29 @@ fn grow_with_payer(
         to: account,
         lamports: shortfall,
     };
-    if let Err(error) = transfer.invoke() {
+    let result = match refund_to {
+        Some(vault)
+            if vault.address() != payer.address() && vault.address() != account.address() =>
+        {
+            // Include the vault so the runtime can see any earlier refund.
+            let accounts = [
+                InstructionAccount::writable_signer(payer.address()),
+                InstructionAccount::writable(account.address()),
+                InstructionAccount::readonly(vault.address()),
+            ];
+            let mut data = [0; 12];
+            data[..4].copy_from_slice(&2u32.to_le_bytes()); // SystemInstruction::Transfer
+            data[4..].copy_from_slice(&shortfall.to_le_bytes());
+            let instruction = InstructionView {
+                program_id: &pinocchio_system::ID,
+                accounts: &accounts,
+                data: &data,
+            };
+            invoke(&instruction, &[payer, account, vault])
+        }
+        _ => transfer.invoke(),
+    };
+    if let Err(error) = result {
         // Only the newly appended bytes are discarded. The old length was valid.
         account.resize(old_len)?;
         return Err(error);
