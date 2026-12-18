@@ -1,0 +1,17 @@
+[package]
+name = "resize-rent-test"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bytemuck = "1"
+pinocchio = "0.10.2"
+pinocchio-log = "0.5.1"
+wheels = { path = "../../wheels" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

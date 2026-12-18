@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from check_release import check_tag, parse_release_ref
+from check_release import check_manifests, check_tag, parse_release_ref
 
 
 class ReleaseRefTests(unittest.TestCase):
@@ -54,6 +54,25 @@ class ReleaseRefTests(unittest.TestCase):
                 check_tag(ref, {"created": True})
             git.return_value.returncode = 0
             check_tag(ref, {"created": True})
+
+    def test_rust_release_checks_only_publishable_crates(self):
+        version = "0.4.0"
+        wheels = {
+            "name": "wheels", "version": version, "license": "MIT", "publish": None,
+            "dependencies": [{"name": "wheels-macros", "req": f"={version}"}],
+        }
+
+        def check_fixture(publish, fixture_version):
+            fixture = {"name": "test-program", "version": fixture_version, "publish": publish}
+            metadata = json.dumps({"packages": [wheels, fixture]})
+            with patch("check_release.subprocess.check_output", return_value=metadata):
+                check_manifests("rust", version)
+
+        check_fixture([], "0.0.0")
+        with self.assertRaisesRegex(SystemExit, "test-program has version"):
+            check_fixture(None, "0.0.0")
+        with self.assertRaisesRegex(SystemExit, "approved license for test-program"):
+            check_fixture(["crates-io"], version)
 
     def test_pr_branch_for_a_version_bump(self):
         checker = Path(__file__).with_name("check_release_pr.py").resolve()

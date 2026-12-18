@@ -347,7 +347,15 @@
 //! Direct storage implementations such as `AccountView` resize to exactly the
 //! requested byte length. To reduce repeated reallocations while growing a
 //! trailing extendable Vec in a loop, wrap the storage in [`MaxLenStorage`]
-//! before calling `decode_mut()`.
+//! before calling `decode_mut()`. Use [`MaxLenStorage::for_account`] to specify
+//! a [`ResizeRentPolicy`]. Rent is based on the final account allocation,
+//! including spare slots. Pushing into a spare slot leaves balances unchanged.
+//!
+//! Clearing a trailing flexible option shrinks the account to the end of its
+//! zero tag. For example, a one-byte header and an optional 32-byte key occupy
+//! 34 bytes when set and 2 bytes when cleared. A refund policy releases the
+//! decrease in the rent minimum, up to the balance available above the new
+//! minimum. Any pre-existing surplus stays in the account.
 //!
 //! # Why Layouts Exist
 //!
@@ -410,8 +418,10 @@ mod extendable_vec;
 mod fixed_capacity_vec;
 mod fixed_slice;
 mod length_residues;
+mod resize_rent;
 #[doc(hidden)]
 pub use length_residues::LengthResidues;
+pub use resize_rent::ResizeRentPolicy;
 mod storage;
 mod value_mut;
 mod variable_slice;

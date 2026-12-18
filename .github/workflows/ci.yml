@@ -30,8 +30,25 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::crate_in_macro_def
-      - name: Run tests and doctests
-        run: cargo test --workspace --locked
+      - name: Cache SBF build tools
+        id: sbf-tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-build-sbf
+            ~/.cache/solana/v1.54/platform-tools
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-build-sbf-4.1.0-platform-v1.54
+      - name: Install SBF build tools
+        if: steps.sbf-tools.outputs.cache-hit != 'true'
+        run: cargo +stable install --locked --version 4.1.0 --bin cargo-build-sbf cargo-build-sbf
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: rust/program-test/resize-rent/test_resize_rent.py
+      - name: Run workspace tests, doctests and LiteSVM
+        run: cargo test --locked
       - name: Check release branch and tag conventions
         run: python3 -B -m unittest discover -s .github/scripts
 
