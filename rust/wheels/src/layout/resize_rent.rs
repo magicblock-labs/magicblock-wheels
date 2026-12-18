@@ -13,6 +13,45 @@ use crate::DataLayoutError;
 /// allocated data length changes. The calling program must own the writable
 /// state account and authorize any refund destination. A payer used for a
 /// transfer must be a writable, signing System Program wallet.
+///
+/// A shrink refund updates the account balances directly. If the same
+/// instruction then grows the account, the following System Program transfer
+/// must include the refund recipient so Solana can synchronize that earlier
+/// balance update before checking the transfer. The recipient is read-only in
+/// this call and receives no lamports from it.
+///
+/// The `pinocchio_system::instructions::Transfer` helper constructs a call
+/// with only its `from` and `to` accounts. The System Program transfer itself
+/// accepts additional accounts and uses only the first two for the transfer.
+/// Wheels constructs that instruction with `InstructionView` and `invoke`
+/// to pass the extra recipient:
+///
+/// ```text
+/// // Shrinking directly refunds the vault.
+/// state.resize(shorter_len)?;
+/// state.set_lamports(state.lamports() - refund);
+/// vault.set_lamports(vault.lamports() + refund);
+///
+/// // Later growth funds the state from payer. The extra read-only vault lets
+/// // Solana sync the earlier refund before checking this System Program call.
+/// let accounts = [
+///     InstructionAccount::writable_signer(payer.address()), // transfer from
+///     InstructionAccount::writable(state.address()),        // transfer to
+///     InstructionAccount::readonly(vault.address()),       // sync earlier refund
+/// ];
+/// let mut transfer_data = [0; 12];
+/// transfer_data[..4].copy_from_slice(&2u32.to_le_bytes()); // Transfer instruction
+/// transfer_data[4..].copy_from_slice(&shortfall.to_le_bytes());
+/// let instruction = InstructionView {
+///     program_id: &pinocchio_system::ID,
+///     accounts: &accounts,
+///     data: &transfer_data,
+/// };
+/// invoke(&instruction, &[payer, state, vault])?;
+/// ```
+///
+/// The System Program uses the first two accounts as the transfer source and
+/// destination. The third account is included in the CPI for synchronization.
 #[derive(Clone, Copy, Debug)]
 pub enum ResizeRentPolicy<'a> {
     /// Check that the balance covers growth, returning [`DataLayoutError::MissingResizePayer`]
@@ -33,7 +72,10 @@ pub enum ResizeRentPolicy<'a> {
         /// Wallet that covers the shortfall for the final allocation.
         payer: &'a AccountView,
         /// Defaults to the payer. Use [`Self::PayOnly`] to disable refunds.
-        /// Funded growth includes a separate recipient as a read-only CPI account.
+        /// When this is a separate account, funded growth also includes it as a
+        /// read-only account in the System Program CPI. This synchronizes a
+        /// refund earlier in the same instruction. The transfer still moves
+        /// lamports only from `payer` to the resized account.
         refund_to: Option<&'a AccountView>,
     },
 }
@@ -125,14 +167,24 @@ fn grow_with_payer(
         Some(vault)
             if vault.address() != payer.address() && vault.address() != account.address() =>
         {
-            // Include the vault so the runtime can see any earlier refund.
+            // See [ResizeRentPolicy] for why the refund recipient is included.
+            // pinocchio_system::Transfer builds a CPI with exactly two accounts.
+            // Solana syncs caller-side lamport changes only for accounts passed
+            // to a CPI. Include this extra read-only account so the runtime sees
+            // the vault credit from an earlier shrink before checking lamport
+            // balance conservation for this System Program call.
+            //
+            // The System Program transfer reads accounts 0 and 1 as from and
+            // to. The third account does not take part in the transfer.
             let accounts = [
                 InstructionAccount::writable_signer(payer.address()),
                 InstructionAccount::writable(account.address()),
                 InstructionAccount::readonly(vault.address()),
             ];
             let mut data = [0; 12];
-            data[..4].copy_from_slice(&2u32.to_le_bytes()); // SystemInstruction::Transfer
+            // This is the same 12-byte instruction data as pinocchio_system's
+            // Transfer helper: the Transfer discriminator followed by lamports.
+            data[..4].copy_from_slice(&2u32.to_le_bytes());
             data[4..].copy_from_slice(&shortfall.to_le_bytes());
             let instruction = InstructionView {
                 program_id: &pinocchio_system::ID,
